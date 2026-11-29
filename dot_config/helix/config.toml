@@ -41,6 +41,7 @@ h = ":sh lazygit --filter \"%{buffer_name}\""
 m = "@:mv! <C-r>%"
 p = ":sh echo \"%{buffer_name}\" | pbcopy"
 q = ":buffer-close!"
+Q = ":quit!"
 r = ":reload"
 w = ":write!"
 
