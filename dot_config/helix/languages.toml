@@ -44,7 +44,7 @@ language-servers = [
 
 [language-server.csharp]
 command = "csharp-ls"
-environment = { DOTNET_ROOT = "/opt/homebrew/opt/dotnet@10/libexec" }
+environment = { DOTNET_ROOT = "/opt/homebrew/opt/dotnet/libexec", DOTNET_ROLL_FORWARD = "Major" }
 
 [[language]]
 name = "c-sharp"
