@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Create a git worktree in ~/worktree/<repo>-<name> and open it in a new Rex tab
+# with opencode on the left and lazygit on the right.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: worktree <name> [--repo <path>] [--base <ref>] [--prompt-file <file>] [--session <id>]
+
+  <name>         branch name (e.g. fix/login or some-idea)
+  --repo         repo to branch from (default: current directory)
+  --base         ref for a new branch (default: the repo's default branch)
+  --prompt-file  start opencode with this file's contents as its first prompt
+  --session      Rex session to open the tab in (default: the current one)
+EOF
+}
+
+name="" repo="$PWD" base="" prompt_file="" rex_session=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) repo="$2"; shift 2 ;;
+    --base) base="$2"; shift 2 ;;
+    --prompt-file) prompt_file="$2"; shift 2 ;;
+    --session) rex_session="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "worktree: unknown option $1" >&2; usage >&2; exit 2 ;;
+    *) [ -z "$name" ] || { usage >&2; exit 2; }; name="$1"; shift ;;
+  esac
+done
+[ -n "$name" ] || { usage >&2; exit 2; }
+
+# Resolve the main repo, even when run from inside another worktree.
+common_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+main_repo=$(dirname "$common_dir")
+repo_name=$(basename "$main_repo")
+branch="$name"
+path="$HOME/worktree/$repo_name-${name//\//-}"
+
+if git -C "$main_repo" worktree list --porcelain | grep -qx "worktree $path"; then
+  echo "worktree: reusing existing worktree $path"
+elif [ -e "$path" ]; then
+  echo "worktree: $path exists but is not a worktree of $main_repo" >&2
+  exit 1
+elif git -C "$main_repo" show-ref --verify --quiet "refs/heads/$branch"; then
+  git -C "$main_repo" worktree add "$path" "$branch"
+else
+  if [ -z "$base" ]; then
+    default=$(git -C "$main_repo" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+    if [ -n "$default" ]; then
+      git -C "$main_repo" fetch --quiet origin "${default#origin/}" 2>/dev/null || true
+      base="$default"
+    else
+      for b in main master; do
+        git -C "$main_repo" show-ref --verify --quiet "refs/heads/$b" && { base="$b"; break; }
+      done
+      base="${base:-HEAD}"
+    fi
+  fi
+  git -C "$main_repo" worktree add --no-track "$path" -b "$branch" "$base"
+fi
+
+# REX_SESSION can be stale (e.g. inherited by a long-running opencode server),
+# so ask Rex which session we're actually in.
+if [ -z "$rex_session" ] && command -v rex >/dev/null; then
+  rex_session=$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty' || true)
+fi
+if [ -z "$rex_session" ]; then
+  echo "worktree: created $path (not in Rex, so no tab was opened)"
+  exit 0
+fi
+
+oc=(opencode)
+if [ -n "$prompt_file" ]; then
+  oc+=(--prompt "$(cat "$prompt_file")")
+fi
+
+tab="${name//\//-}"
+created=$(rex window new -s "$rex_session" "$tab" -c "$path" --interactive --json -- "${oc[@]}")
+oc_block=$(printf '%s' "$created" | jq -er '.block_ids[0]')
+rex split -s "$rex_session" -b "$oc_block" --split=right --ratio 35 \
+  --focus=false -c "$path" --interactive --json -- lazygit >/dev/null
+
+echo "worktree: $path (branch $branch) opened in Rex tab '$tab'"
