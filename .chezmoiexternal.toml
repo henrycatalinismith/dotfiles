@@ -1,0 +1,14 @@
+[".config/helix/themes/darkstar.toml"]
+type = "file"
+url = "https://raw.githubusercontent.com/henrycatalinismith/darkstar/main/helix/darkstar.toml"
+refreshPeriod = "168h"
+
+[".config/helix/themes/lightstar.toml"]
+type = "file"
+url = "https://raw.githubusercontent.com/henrycatalinismith/darkstar/main/helix/lightstar.toml"
+refreshPeriod = "168h"
+
+[".config/opencode/themes/darkstar.json"]
+type = "file"
+url = "https://raw.githubusercontent.com/henrycatalinismith/darkstar/main/opencode/darkstar.json"
+refreshPeriod = "168h"
