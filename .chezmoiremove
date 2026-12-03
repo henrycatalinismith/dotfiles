@@ -3,5 +3,4 @@
 .config/zsh/conf.d/11-helix.zsh
 .config/alacritty
 .config/ghostty
-.config/zed
 .config/zellij
