@@ -23,8 +23,11 @@ language-servers = [
 ]
 
 [[language]]
-name = "lua"
+name = "pico8"
+scope = "source.pico8"
+grammar = "lua"
 file-types = ["p8"]
+comment-tokens = ["--"]
 language-servers = ["pico8-ls"]
 
 [[language]]
