@@ -6,14 +6,21 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 usage: worktree <name> [--repo <path>] [--base <ref>] [--prompt-file <file>] [--session <id>]
+       worktree rm <name> [--repo <path>] [--session <id>]
 
   <name>         branch name (e.g. fix/login or some-idea)
   --repo         repo to branch from (default: current directory)
   --base         ref for a new branch (default: the repo's default branch)
   --prompt-file  start opencode with this file's contents as its first prompt
   --session      Rex session to open the tab in (default: the current one)
+
+  rm             remove the worktree, delete its branch if merged and close its
+                 Rex tab. Refuses if the worktree has uncommitted changes.
 EOF
 }
+
+remove=""
+if [ "${1:-}" = rm ]; then remove=1; shift; fi
 
 name="" repo="$PWD" base="" prompt_file="" rex_session=""
 while [ $# -gt 0 ]; do
@@ -35,6 +42,42 @@ main_repo=$(dirname "$common_dir")
 repo_name=$(basename "$main_repo")
 branch="$name"
 path="$HOME/worktree/$repo_name-${name//\//-}"
+tab="${name//\//-}"
+
+# REX_SESSION can be stale (e.g. inherited by a long-running opencode server),
+# so ask Rex which session we're actually in.
+find_rex_session() {
+  if [ -z "$rex_session" ] && command -v rex >/dev/null; then
+    rex_session=$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty' || true)
+  fi
+}
+
+if [ -n "$remove" ]; then
+  if ! git -C "$main_repo" worktree list --porcelain | grep -qx "worktree $path"; then
+    echo "worktree: $path is not a worktree of $main_repo" >&2
+    exit 1
+  fi
+  git -C "$main_repo" worktree remove "$path"
+  echo "worktree: removed $path"
+
+  # git branch -d only knows about real merges, so ask GitHub about squash merges.
+  if git -C "$main_repo" branch -d "$branch" 2>/dev/null; then
+    echo "worktree: deleted merged branch $branch"
+  elif command -v gh >/dev/null &&
+    [ "$(cd "$main_repo" && gh pr view "$branch" --json state -q .state 2>/dev/null)" = MERGED ]; then
+    git -C "$main_repo" branch -D "$branch"
+  elif git -C "$main_repo" show-ref --verify --quiet "refs/heads/$branch"; then
+    echo "worktree: kept branch $branch because it isn't merged"
+  fi
+
+  find_rex_session
+  if [ -n "$rex_session" ]; then
+    rex window ls -s "$rex_session" --json 2>/dev/null |
+      jq -r --arg tab "$tab" '.windows[] | select(.label == $tab) | .window_id' |
+      while read -r window; do rex window close -s "$rex_session" "$window"; done
+  fi
+  exit 0
+fi
 
 if git -C "$main_repo" worktree list --porcelain | grep -qx "worktree $path"; then
   echo "worktree: reusing existing worktree $path"
@@ -59,11 +102,8 @@ else
   git -C "$main_repo" worktree add --no-track "$path" -b "$branch" "$base"
 fi
 
-# REX_SESSION can be stale (e.g. inherited by a long-running opencode server),
-# so ask Rex which session we're actually in.
-if [ -z "$rex_session" ] && command -v rex >/dev/null; then
-  rex_session=$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty' || true)
-fi
+# REX_SESSION can be stale, so find_rex_session asks Rex directly.
+find_rex_session
 if [ -z "$rex_session" ]; then
   echo "worktree: created $path (not in Rex, so no tab was opened)"
   exit 0
@@ -74,7 +114,6 @@ if [ -n "$prompt_file" ]; then
   oc+=(--prompt "$(cat "$prompt_file")")
 fi
 
-tab="${name//\//-}"
 created=$(rex window new -s "$rex_session" "$tab" -c "$path" --interactive --json -- "${oc[@]}")
 oc_block=$(printf '%s' "$created" | jq -er '.block_ids[0]')
 rex split -s "$rex_session" -b "$oc_block" --split=right --ratio 35 \
