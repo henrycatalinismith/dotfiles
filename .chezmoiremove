@@ -1,0 +1,3 @@
+.config/zsh/conf.d/05-keybindings.zsh
+.config/zsh/conf.d/10-path.zsh
+.config/zsh/conf.d/11-helix.zsh

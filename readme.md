@@ -12,8 +12,6 @@ chezmoi init --source ~/dotfiles --apply henrycatalinismith
 brew bundle --file ~/dotfiles/brewfile
 ```
 
-Helix is built from source and isn't in `brewfile`.
-
 ## License
 
 [FCL](https://github.com/henrycatalinismith/dotfiles/blob/main/license)

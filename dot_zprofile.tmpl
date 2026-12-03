@@ -4,4 +4,10 @@ for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
 done
 unset b
 {{ end -}}
-source "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/env.d/10-path.zsh"
+# brew shellenv puts Homebrew's directories at the front of PATH, ahead of the
+# ones env.d added in .zshenv. Re-run env.d so our own directories (including a
+# local Helix build) win over Homebrew's.
+for file in "${XDG_CONFIG_HOME:-$HOME/.config}"/zsh/env.d/*.zsh(N); do
+  source "$file"
+done
+unset file
