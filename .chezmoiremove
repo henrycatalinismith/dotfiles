@@ -4,3 +4,4 @@
 .config/alacritty
 .config/ghostty
 .config/zellij
+.config/rex/darkstar.toml
