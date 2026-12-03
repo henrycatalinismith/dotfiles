@@ -5,3 +5,4 @@
 .config/ghostty
 .config/zellij
 .config/rex/darkstar.toml
+.config/zsh/conf.d/40-syntax-highlighting.zsh

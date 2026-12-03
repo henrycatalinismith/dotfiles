@@ -41,6 +41,7 @@ brew "typescript"
 brew "typescript-language-server"
 brew "yt-dlp"
 brew "zsh-autosuggestions"
+brew "zsh-syntax-highlighting"
 
 cask "boop"
 cask "caffeine"
