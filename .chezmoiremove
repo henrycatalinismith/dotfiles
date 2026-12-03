@@ -6,3 +6,8 @@
 .config/zellij
 .config/rex/darkstar.toml
 .config/zsh/conf.d/40-syntax-highlighting.zsh
+.config/dock.sh
+.config/finder.sh
+.config/safari.sh
+.config/trackpad.sh
+.config/windowmanager.sh
