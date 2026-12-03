@@ -39,6 +39,7 @@ brew "typescript-language-server"
 brew "yt-dlp"
 brew "zsh-autosuggestions"
 
+cask "boop"
 cask "caffeine"
 cask "firefox"
 cask "font-iosevka"
