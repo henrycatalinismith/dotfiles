@@ -1,3 +1,6 @@
+# Only what a new machine needs: tools the dotfiles depend on and apps I always
+# want. Not a record of everything installed, so don't suggest adding the rest.
+
 brew "atuin"
 brew "chezmoi"
 brew "direnv"
