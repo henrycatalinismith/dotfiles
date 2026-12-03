@@ -8,7 +8,6 @@ vim.o.signcolumn = "yes:2"
 vim.o.updatetime = 250
 vim.o.clipboard = "unnamedplus"
 vim.opt.fillchars:append({ eob = " " })
-vim.cmd.colorscheme("darkstar")
 
 vim.api.nvim_create_autocmd("FileType", {
  pattern = {
@@ -104,7 +103,12 @@ vim.pack.add({
  "https://github.com/nvim-lualine/lualine.nvim",
  "https://github.com/saghen/blink.lib",
  "https://github.com/saghen/blink.cmp",
+ "https://github.com/henrycatalinismith/darkstar",
  })
+
+-- The darkstar repo keeps its Neovim theme under nvim/ rather than at the root.
+vim.opt.runtimepath:append(vim.pack.get({ "darkstar" })[1].path .. "/nvim")
+vim.cmd.colorscheme("darkstar")
 
 require("fidget").setup({})
 
