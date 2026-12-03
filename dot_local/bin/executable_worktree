@@ -70,11 +70,27 @@ if [ -n "$remove" ]; then
     echo "worktree: kept branch $branch because it isn't merged"
   fi
 
+  # Agents often run outside any Rex session, so look for the tab in every
+  # session unless one was given or detected.
   find_rex_session
-  if [ -n "$rex_session" ]; then
-    rex window ls -s "$rex_session" --json 2>/dev/null |
-      jq -r --arg tab "$tab" '.windows[] | select(.label == $tab) | .window_id' |
-      while read -r window; do rex window close -s "$rex_session" "$window"; done
+  if command -v rex >/dev/null; then
+    if [ -n "$rex_session" ]; then
+      sessions="$rex_session"
+    else
+      sessions=$(rex session ls --json 2>/dev/null | jq -r '.sessions[]?.session_id // .[]?.session_id' || true)
+    fi
+    matches=$(for s in $sessions; do
+      rex window ls -s "$s" --json 2>/dev/null |
+        jq -r --arg s "$s" --arg tab "$tab" '.windows[] | select(.label == $tab) | "\($s) \(.window_id)"'
+    done)
+    count=$(printf '%s' "$matches" | grep -c . || true)
+    if [ "$count" -eq 1 ]; then
+      read -r s window <<<"$matches"
+      rex window close -s "$s" "$window"
+      echo "worktree: closed Rex tab '$tab'"
+    elif [ "$count" -gt 1 ]; then
+      echo "worktree: found $count Rex tabs named '$tab', so closed none" >&2
+    fi
   fi
   exit 0
 fi

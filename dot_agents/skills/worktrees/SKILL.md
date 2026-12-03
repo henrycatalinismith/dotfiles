@@ -1,10 +1,10 @@
 ---
 name: worktrees
 description: >
-  Use BEFORE creating a git worktree in any repo, whether the user asks for one
-  ("create a worktree to work on this", "spin this off into a worktree") or you
+  Use BEFORE creating or removing a git worktree in any repo, whether the user
+  asks ("create a worktree to work on this", "clean up that worktree") or you
   need an isolated checkout for parallel work. All worktrees must live in
-  ~/worktree and are opened with the `worktree` command.
+  ~/worktree and are created and removed with the `worktree` command.
 ---
 
 # Creating git worktrees
@@ -67,5 +67,9 @@ user the path. Don't try to open tabs yourself.
 
 ## Removing
 
-`git worktree remove <path>`, never `rm -rf`. Close its Rex tab first if one is
-open.
+Run `worktree rm <branch>` from the repo (or pass `--repo <path>`). It removes
+the worktree, deletes the branch if it's merged (squash merges included) and
+closes its Rex tab. Don't do these steps by hand, and never `rm -rf` a worktree.
+
+If it refuses because of uncommitted changes, show the user what's uncommitted
+and ask before doing anything else.
