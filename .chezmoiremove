@@ -10,3 +10,4 @@
 .config/safari.sh
 .config/trackpad.sh
 .config/windowmanager.sh
+.config/zellij/plugins-src

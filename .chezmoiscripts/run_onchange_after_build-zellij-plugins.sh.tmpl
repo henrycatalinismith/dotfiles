@@ -1,0 +1,9 @@
+#!/bin/sh
+# Rebuild zellij plugins when their source changes.
+# Cargo.toml: {{ include "zellij-plugins/Cargo.toml" | sha256sum }}
+# sidebar/Cargo.toml: {{ include "zellij-plugins/sidebar/Cargo.toml" | sha256sum }}
+# sidebar/src/main.rs: {{ include "zellij-plugins/sidebar/src/main.rs" | sha256sum }}
+# palette/Cargo.toml: {{ include "zellij-plugins/palette/Cargo.toml" | sha256sum }}
+# palette/src/main.rs: {{ include "zellij-plugins/palette/src/main.rs" | sha256sum }}
+# layouts/rex.kdl: {{ include "dot_config/zellij/layouts/rex.kdl" | sha256sum }}
+exec "{{ .chezmoi.sourceDir }}/zellij-plugins/build.sh"

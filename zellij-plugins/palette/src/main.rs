@@ -4,7 +4,7 @@ use zellij_tile::prelude::*;
 const RESET: &str = "\u{1b}[0m";
 const DEFAULT_DIRS: &str = "~/*/ ~/sverigesradio/*/ ~/sverigesradio/*/*/ ~/.config/*/";
 // Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
-const NEW_SESSION_LAYOUT: &str = include_str!("../../../layouts/rex.kdl");
+const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
 
 #[derive(Clone, PartialEq)]
 enum Action {
