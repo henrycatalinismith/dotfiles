@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use zellij_tile::prelude::*;
 
 const RESET: &str = "\u{1b}[0m";
 const DEFAULT_DIRS: &str = "~/*/ ~/sverigesradio/*/ ~/sverigesradio/*/*/ ~/.config/*/";
+/// Prints $HOME, then each session spec preceded by an ASCII record separator line.
+const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/rex/sessions/*.lua; do [ -f "$f" ] && printf '\036\n' && cat "$f"; done"#;
+const WORKTREE_SCRIPT: &str = r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; exec worktree "$1" --repo "$2" 2>&1"#;
 // Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
 const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
 
@@ -23,6 +27,16 @@ enum Action {
     SwitchTab(String, usize, bool),
     KillThisSession(String),
     OpenDirInTab(String),
+    StartSession(usize),
+    NewWorktree,
+}
+
+/// A Rex session spec from ~/.config/rex/sessions/*.lua, so both apps share one list.
+#[derive(Clone)]
+struct SessionSpec {
+    label: String,
+    cwd: String,
+    tabs: Vec<(Vec<String>, bool)>,
 }
 
 #[derive(Clone)]
@@ -53,6 +67,7 @@ enum Prompt {
     RenameSession,
     RenameTab,
     NewSession,
+    NewWorktree,
 }
 
 #[derive(Default)]
@@ -66,6 +81,10 @@ struct Palette {
     dirs: Vec<String>,
     dir_globs: String,
     permitted: bool,
+    specs: Vec<SessionSpec>,
+    panes: PaneManifest,
+    /// Shown under the prompt while a background command runs or after it fails.
+    status: Option<String>,
 }
 
 register_plugin!(Palette);
@@ -85,6 +104,7 @@ impl ZellijPlugin for Palette {
         subscribe(&[
             EventType::SessionUpdate,
             EventType::TabUpdate,
+            EventType::PaneUpdate,
             EventType::Key,
             EventType::PermissionRequestResult,
             EventType::RunCommandResult,
@@ -110,6 +130,9 @@ impl ZellijPlugin for Palette {
                 if let Ok(snapshot) = get_session_list() {
                     self.merge_sessions(snapshot.live_sessions);
                 }
+                let mut ctx = BTreeMap::new();
+                ctx.insert("specs".to_string(), String::new());
+                run_command(&["sh", "-c", SPECS_SCRIPT], ctx);
                 true
             }
             Event::SessionUpdate(sessions, _) => {
@@ -118,6 +141,25 @@ impl ZellijPlugin for Palette {
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
+                true
+            }
+            Event::PaneUpdate(panes) => {
+                self.panes = panes;
+                false
+            }
+            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
+                self.specs = parse_specs(&String::from_utf8_lossy(&stdout));
+                true
+            }
+            Event::RunCommandResult(code, stdout, stderr, ctx) if ctx.contains_key("worktree") => {
+                if code == Some(0) {
+                    close_self();
+                    return false;
+                }
+                let err = String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr })
+                    .trim()
+                    .to_string();
+                self.status = Some(format!("\u{1b}[38;5;203m{}", err.lines().last().unwrap_or("worktree failed")));
                 true
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("dirs") => {
@@ -143,6 +185,7 @@ impl ZellijPlugin for Palette {
             (Some(Prompt::RenameSession), _) => "New session name",
             (Some(Prompt::RenameTab), _) => "New tab name",
             (Some(Prompt::NewSession), _) => "Name for the new session",
+            (Some(Prompt::NewWorktree), _) => "Branch name for the new worktree",
             (_, Some(Page::Sessions)) => "Switch to session…",
             (_, Some(Page::KillSessions)) => "Kill session…",
             (_, Some(Page::Directories)) => "Open directory in new tab…",
@@ -161,10 +204,17 @@ impl ZellijPlugin for Palette {
 
         if let Some(prompt) = self.prompt {
             let hint = match prompt {
-                Prompt::NewSession => "Enter to create and switch · Esc to go back",
-                _ => "Enter to rename · Esc to go back",
+                Prompt::NewSession => "Enter to create and switch · Esc to go back".to_string(),
+                Prompt::NewWorktree => match self.focused_cwd() {
+                    Some(cwd) => format!("Branches from {} · opens opencode + lazygit", tildify(&cwd)),
+                    None => "Can't tell which folder the focused pane is in".to_string(),
+                },
+                _ => "Enter to rename · Esc to go back".to_string(),
             };
             out.push(format!(" \u{1b}[38;5;243m{hint}{RESET}"));
+            if let Some(status) = &self.status {
+                out.push(format!(" \u{1b}[38;5;243m{status}{RESET}"));
+            }
             print!("{}", out.join("\n"));
             return;
         }
@@ -218,7 +268,9 @@ impl Palette {
                     Item::new("Toggle Fullscreen", "", false, Action::ToggleFullscreen),
                     Item::new("Toggle Floating Panes", "", false, Action::ToggleFloating),
                     Item::new("Detach", "", false, Action::Detach),
+                    Item::new("New Worktree…", "git", true, Action::NewWorktree),
                 ];
+                items.extend(self.spec_items());
                 if !self.query.is_empty() {
                     items.extend(self.session_items(false));
                     items.extend(self.tab_items());
@@ -277,6 +329,71 @@ impl Palette {
             .collect()
     }
 
+    fn spec_items(&self) -> Vec<Item> {
+        self.specs
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                let running = self.sessions.iter().any(|s| s.name == spec.label);
+                Item {
+                    title: format!("Start Session: {}", spec.label),
+                    detail: if running { "running".into() } else { tildify(&spec.cwd) },
+                    hint: "session".into(),
+                    submenu: false,
+                    action: Action::StartSession(i),
+                }
+            })
+            .collect()
+    }
+
+    /// The terminal pane the palette was opened over.
+    fn focused_terminal(&self) -> Option<u32> {
+        let tab = self.tabs.iter().find(|t| t.active)?;
+        let panes = self.panes.panes.get(&tab.position)?;
+        let terminals = || panes.iter().filter(|p| !p.is_plugin && !p.is_floating);
+        terminals().find(|p| p.is_focused).or_else(|| terminals().next()).map(|p| p.id)
+    }
+
+    fn focused_cwd(&self) -> Option<String> {
+        let id = self.focused_terminal()?;
+        get_pane_cwd(PaneId::Terminal(id)).ok().map(|p| p.display().to_string())
+    }
+
+    fn start_session(&self, spec: &SessionSpec) {
+        if self.sessions.iter().any(|s| s.name == spec.label) {
+            switch_session(Some(&spec.label));
+            return;
+        }
+        // Reuse rex.kdl's tab templates, so every tab gets the sidebar.
+        let base = NEW_SESSION_LAYOUT;
+        let head = &base[..base.rfind("    tab {").unwrap_or(base.len())];
+        let mut layout = head.replacen("layout {", &format!("layout {{\n    cwd {}", kdl_string(&spec.cwd)), 1);
+        if spec.tabs.is_empty() {
+            layout.push_str("    tab {\n        pane\n    }\n");
+        }
+        for (command, active) in &spec.tabs {
+            let Some((program, args)) = command.split_first() else { continue };
+            let focus = if *active { " focus=true" } else { "" };
+            let args = if args.is_empty() {
+                String::new()
+            } else {
+                let quoted: Vec<String> = args.iter().map(|a| kdl_string(a)).collect();
+                format!(" {{ args {}; }}", quoted.join(" "))
+            };
+            layout.push_str(&format!(
+                "    tab name={}{focus} {{\n        pane command={} close_on_exit=true{args}\n    }}\n",
+                kdl_string(program),
+                kdl_string(program),
+            ));
+        }
+        layout.push_str("}\n");
+        switch_session_with_layout(
+            Some(&spec.label),
+            LayoutInfo::Stringified(layout),
+            Some(PathBuf::from(&spec.cwd)),
+        );
+    }
+
     fn tab_items(&self) -> Vec<Item> {
         self.sessions
             .iter()
@@ -313,14 +430,16 @@ impl Palette {
                 .find(|t| t.active)
                 .map(|t| t.name.clone())
                 .unwrap_or_default(),
-            Prompt::NewSession => String::new(),
+            Prompt::NewSession | Prompt::NewWorktree => String::new(),
         };
+        self.status = None;
         self.prompt = Some(prompt);
     }
 
     fn back(&mut self) {
         if self.prompt.is_some() {
             self.prompt = None;
+            self.status = None;
             self.query.clear();
         } else if self.page != Some(Page::Root) {
             self.open_page(Page::Root);
@@ -346,6 +465,24 @@ impl Palette {
                 LayoutInfo::Stringified(NEW_SESSION_LAYOUT.to_string()),
                 None,
             ),
+            Prompt::NewWorktree => {
+                let Some(cwd) = self.focused_cwd() else { return };
+                let mut env = BTreeMap::new();
+                if let Some(s) = self.current_session() {
+                    env.insert("ZELLIJ_SESSION_NAME".to_string(), s.name.clone());
+                }
+                let mut ctx = BTreeMap::new();
+                ctx.insert("worktree".to_string(), String::new());
+                run_command_with_env_variables_and_cwd(
+                    &["sh", "-c", WORKTREE_SCRIPT, "sh", &value, &cwd],
+                    env,
+                    PathBuf::from(&cwd),
+                    ctx,
+                );
+                self.status = Some("Creating worktree…".into());
+                // Stay open to report failures; success closes the palette.
+                return;
+            }
         }
         close_self();
     }
@@ -358,10 +495,25 @@ impl Palette {
             Action::RenameSession => return self.open_prompt(Prompt::RenameSession),
             Action::RenameTab => return self.open_prompt(Prompt::RenameTab),
             Action::NewSession => return self.open_prompt(Prompt::NewSession),
+            Action::NewWorktree => return self.open_prompt(Prompt::NewWorktree),
+            Action::StartSession(i) => {
+                if let Some(spec) = self.specs.get(i) {
+                    self.start_session(spec);
+                }
+            }
             Action::NewTab => {
                 new_tab::<&str>(None, None);
             }
-            Action::CloseTab => close_focused_tab(),
+            Action::CloseTab => {
+                // The sidebar's navigator keeps the last tab from closing the window.
+                let mut config = BTreeMap::new();
+                config.insert("mode".to_string(), "navigator".to_string());
+                pipe_message_to_plugin(
+                    MessageToPlugin::new("close-tab")
+                        .with_plugin_url("file:~/.config/zellij/plugins/rex-sidebar.wasm")
+                        .with_plugin_config(config),
+                );
+            }
             Action::ToggleFullscreen => {
                 close_self();
                 toggle_focus_fullscreen();
@@ -495,6 +647,51 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i64> {
         pos = found + 1;
     }
     Some(score)
+}
+
+/// Reads just enough of the Lua session specs for the shapes in ~/.config/rex/sessions:
+/// `label = "…"`, `cwd = "…"` and one `{ command = { "prog", "arg" }, active = true }` per line.
+fn parse_specs(out: &str) -> Vec<SessionSpec> {
+    let mut chunks = out.split("\u{1e}\n");
+    let home = chunks.next().unwrap_or("").trim().to_string();
+    let expand = |p: String| match p.strip_prefix('~') {
+        Some(rest) => format!("{home}{rest}"),
+        None => p,
+    };
+    chunks
+        .filter_map(|chunk| {
+            let mut label = None;
+            let mut cwd = None;
+            let mut tabs = Vec::new();
+            for line in chunk.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.split_once("command").map(|(_, r)| r) {
+                    let inner = rest.split_once('{').and_then(|(_, r)| r.split_once('}')).map(|(i, _)| i);
+                    let words = inner.map(quoted_strings).unwrap_or_default();
+                    if !words.is_empty() {
+                        tabs.push((words, line.contains("active") && line.contains("true")));
+                    }
+                } else if line.starts_with("label") && label.is_none() {
+                    label = quoted_strings(line).into_iter().next();
+                } else if line.starts_with("cwd") && cwd.is_none() {
+                    cwd = quoted_strings(line).into_iter().next();
+                }
+            }
+            Some(SessionSpec {
+                label: label?,
+                cwd: expand(cwd.unwrap_or_else(|| "~".into())),
+                tabs,
+            })
+        })
+        .collect()
+}
+
+fn quoted_strings(s: &str) -> Vec<String> {
+    s.split('"').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+fn kdl_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn tildify(path: &str) -> String {

@@ -70,6 +70,16 @@ if [ -n "$remove" ]; then
     echo "worktree: kept branch $branch because it isn't merged"
   fi
 
+  if [ -n "${ZELLIJ_SESSION_NAME:-}" ]; then
+    id=$(zellij --session "$ZELLIJ_SESSION_NAME" action list-tabs --json 2>/dev/null |
+      jq -r --arg tab "$tab" '[.[] | select(.name == $tab)] | if length == 1 then .[0].tab_id else empty end' || true)
+    if [ -n "$id" ]; then
+      zellij --session "$ZELLIJ_SESSION_NAME" action close-tab-by-id "$id"
+      echo "worktree: closed zellij tab '$tab'"
+    fi
+    exit 0
+  fi
+
   # Agents often run outside any Rex session, so look for the tab in every
   # session unless one was given or detected.
   find_rex_session
@@ -116,6 +126,31 @@ else
     fi
   fi
   git -C "$main_repo" worktree add --no-track "$path" -b "$branch" "$base"
+fi
+
+# Inside zellij, open the same opencode + lazygit tab there instead of in Rex.
+if [ -n "${ZELLIJ_SESSION_NAME:-}" ]; then
+  kdl() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+  oc_args=""
+  if [ -n "$prompt_file" ]; then
+    oc_args="{ args \"--prompt\" $(kdl "$(cat "$prompt_file")"); }"
+  fi
+  zellij --session "$ZELLIJ_SESSION_NAME" action new-tab --name "$tab" --cwd "$path" --layout-string "
+layout {
+  tab {
+    pane split_direction=\"vertical\" {
+      pane size=30 borderless=true {
+        plugin location=\"file:$HOME/.config/zellij/plugins/rex-sidebar.wasm\"
+      }
+      pane split_direction=\"vertical\" {
+        pane command=\"opencode\" focus=true $oc_args
+        pane command=\"lazygit\" size=\"35%\"
+      }
+    }
+  }
+}" >/dev/null
+  echo "worktree: $path (branch $branch) opened in zellij tab '$tab'"
+  exit 0
 fi
 
 # REX_SESSION can be stale, so find_rex_session asks Rex directly.

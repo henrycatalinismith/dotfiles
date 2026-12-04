@@ -11,7 +11,7 @@ struct Row {
     detail: String,
     is_current_session: bool,
     is_active_tab: bool,
-    busy: bool,
+    status: AttentionStatus,
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -23,7 +23,7 @@ const BUSY_QUERY: &str = "sqlite3 -readonly ~/.local/share/opencode/opencode.db 
     'select title from session_v2 where parent_id is null and time_busy > coalesce(time_idle, 0)'";
 
 enum Line {
-    Header(String, bool),
+    Header(String, bool, AttentionStatus),
     Item(usize),
     Blank,
 }
@@ -48,6 +48,9 @@ struct Sidebar {
     busy_titles: Vec<String>,
     ticks: u32,
 }
+
+/// Gives the client time to switch away before the session goes.
+const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
 
 register_plugin!(Sidebar);
 
@@ -100,7 +103,7 @@ impl ZellijPlugin for Sidebar {
                     self.poll_busy();
                     return true;
                 }
-                self.rows.iter().any(|r| r.busy)
+                self.rows.iter().any(|r| r.status == AttentionStatus::Working)
             }
             Event::RunCommandResult(Some(0), stdout, _, ctx) if ctx.contains_key("busy") => {
                 let busy: Vec<String> = String::from_utf8_lossy(&stdout)
@@ -166,7 +169,9 @@ impl ZellijPlugin for Sidebar {
         for line in self.lines.iter().skip(self.scroll).take(rows) {
             out.push(match line {
                 Line::Blank => String::new(),
-                Line::Header(name, current) => render_header(name, *current, cols),
+                Line::Header(name, current, status) => {
+                    render_header(name, *current, *status, cols, self.ticks)
+                }
                 Line::Item(i) => {
                     let row = &self.rows[*i];
                     let under_cursor = self.focused && self.cursor == *i;
@@ -189,6 +194,7 @@ impl ZellijPlugin for Sidebar {
         match msg.name.as_str() {
             "next" => self.step(focused_tab, 1),
             "prev" => self.step(focused_tab, -1),
+            "close-tab" => self.close_tab(focused_tab),
             _ => {}
         }
         false
@@ -211,9 +217,53 @@ impl Sidebar {
             self.tab_had_terminals = true;
         } else if self.tab_had_terminals {
             self.tab_had_terminals = false;
-            match self.current_tabs.iter().find(|t| t.position == *tab_position) {
-                Some(tab) => close_tab_with_id(tab.tab_id as u64),
-                None => close_tab_with_index(*tab_position),
+            let tab_position = *tab_position;
+            self.close_tab(tab_position);
+        }
+    }
+
+    /// Closes a tab without letting the last one take the whole window with it:
+    /// the last tab of a session moves you to the next session and kills this one,
+    /// and the last tab of the only session is swapped for a fresh tab.
+    fn close_tab(&mut self, tab_position: usize) {
+        let tab_id = self
+            .current_tabs
+            .iter()
+            .find(|t| t.position == tab_position)
+            .map(|t| t.tab_id as u64);
+        let close = || match tab_id {
+            Some(id) => close_tab_with_id(id),
+            None => close_tab_with_index(tab_position),
+        };
+        if self.current_tabs.len() > 1 {
+            return close();
+        }
+        // The headless navigator never gets a ModeUpdate, so fall back to the session list.
+        let current = self
+            .session_name
+            .clone()
+            .or_else(|| self.rows.iter().find(|r| r.is_current_session).map(|r| r.session.clone()));
+        let Some(current) = current else { return close() };
+        let mut names: Vec<&str> = Vec::new();
+        for r in &self.rows {
+            if names.last() != Some(&r.session.as_str()) {
+                names.push(&r.session);
+            }
+        }
+        let here = names.iter().position(|n| *n == current);
+        let next = here.and_then(|i| {
+            (1..names.len()).map(|d| names[(i + d) % names.len()]).find(|n| *n != current)
+        });
+        match next {
+            Some(next) => {
+                switch_session(Some(next));
+                // Timers stop once no client is watching this session, so kill it from the host.
+                // delete-session also clears it from the resurrectable list.
+                run_command(&["sh", "-c", KILL_SCRIPT, "sh", &current], BTreeMap::new());
+            }
+            None => {
+                new_tab::<&str>(None, None);
+                close();
             }
         }
     }
@@ -267,19 +317,23 @@ impl Sidebar {
         self.lines.clear();
         for s in &sessions {
             self.lines.push(Line::Blank);
-            self.lines.push(Line::Header(s.name.clone(), s.is_current_session));
+            let header = self.lines.len();
+            self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle));
+            let mut session_status = AttentionStatus::Idle;
             let mut tabs = s.tabs.clone();
             tabs.sort_by_key(|t| t.position);
             for t in tabs {
                 let tab_panes = s.panes.panes.get(&t.position);
                 let (label, detail) = tab_label(&t, tab_panes);
-                let busy = tab_panes.is_some_and(|ps| {
+                let opencode_busy = tab_panes.is_some_and(|ps| {
                     ps.iter().any(|p| {
                         p.title
                             .strip_prefix("OC | ")
                             .is_some_and(|title| self.busy_titles.iter().any(|b| b == title))
                     })
                 });
+                let status = tab_status(&t, opencode_busy);
+                session_status = session_status.max(status);
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
                     session: s.name.clone(),
@@ -288,8 +342,12 @@ impl Sidebar {
                     detail,
                     is_current_session: s.is_current_session,
                     is_active_tab: t.active,
-                    busy,
+                    status,
                 });
+            }
+            // The header only summarises sessions you can't see the tabs of at a glance.
+            if !s.is_current_session {
+                self.lines[header] = Line::Header(s.name.clone(), false, session_status);
             }
         }
 
@@ -467,25 +525,59 @@ fn icon_for(program: &str) -> (&'static str, u8, u8) {
     }
 }
 
-fn render_header(name: &str, current: bool, cols: usize) -> String {
+/// The opencode busy flag covers sessions started before zellij's attention tracking noticed them.
+fn tab_status(tab: &TabInfo, opencode_busy: bool) -> AttentionStatus {
+    let status = if tab.attention.muted { AttentionStatus::Idle } else { tab.attention.status };
+    match status {
+        // The tab you're looking at doesn't need to tell you it has new output.
+        AttentionStatus::NewOutput | AttentionStatus::Quiet if tab.active => AttentionStatus::Idle,
+        s if opencode_busy && s < AttentionStatus::Working => AttentionStatus::Working,
+        s => s,
+    }
+}
+
+/// Rex-style badge drawn at the right edge of a row: (text, colour).
+fn badge(status: AttentionStatus, ticks: u32) -> Option<(&'static str, &'static str)> {
+    match status {
+        AttentionStatus::Working => Some((SPINNER[ticks as usize % SPINNER.len()], "\u{1b}[38;5;75m")),
+        AttentionStatus::NeedsYou => Some(("●", "\u{1b}[38;5;214m")),
+        AttentionStatus::Failed => Some(("✗", "\u{1b}[38;5;203m")),
+        AttentionStatus::Done => Some(("✓", "\u{1b}[38;5;114m")),
+        AttentionStatus::NewOutput => Some(("•", "\u{1b}[38;5;245m")),
+        AttentionStatus::Quiet | AttentionStatus::Idle => None,
+    }
+}
+
+fn render_header(name: &str, current: bool, status: AttentionStatus, cols: usize, ticks: u32) -> String {
     let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
-    format!(" {style}{}{RESET}", truncate(name, cols.saturating_sub(2)))
+    let Some((mark, colour)) = badge(status, ticks) else {
+        return format!(" {style}{}{RESET}", truncate(name, cols.saturating_sub(2)));
+    };
+    let name = truncate(name, cols.saturating_sub(5));
+    let pad = cols.saturating_sub(name.chars().count() + 4);
+    format!(" {style}{name}{RESET}{}{colour}{mark}{RESET}  ", " ".repeat(pad))
 }
 
 fn render_item(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String {
     let (glyph, chip_bg, chip_fg) = icon_for(&row.label);
-    let glyph = if row.busy { SPINNER[ticks as usize % SPINNER.len()] } else { glyph };
     let highlighted = row.is_current_session && row.is_active_tab;
     // Matches lazygit's darkstar selectedLineBgColor.
-    let row_bg = if highlighted { "\u{1b}[48;2;0;43;54m" } else { "\u{1b}[49m" };
+    let row_bg = if highlighted {
+        "\u{1b}[48;2;0;43;54m"
+    } else if under_cursor {
+        "\u{1b}[48;2;10;32;38m"
+    } else {
+        "\u{1b}[49m"
+    };
     let chip_bg = if chip_bg == 0 { row_bg.to_string() } else { format!("\u{1b}[48;5;{chip_bg}m") };
-    let _ = under_cursor;
-    let marker = " ";
+    let marker = if highlighted { "\u{1b}[38;5;39m▎" } else { " " };
     let detail_fg = "\u{1b}[38;5;247m";
     let label_fg = if under_cursor || highlighted { "\u{1b}[1;38;5;255m" } else { "\u{1b}[38;5;250m" };
+    let badge = badge(row.status, ticks);
 
-    // " ▕ G ▏ label detail" — chip is 3 cells wide, 2 cells of left padding, 1 gap.
-    let used = 2 + 3 + 1;
+    // "▎ G  label detail   ✓  " — chip is 3 cells wide, 2 cells of left padding, 1 gap,
+    // and the badge takes 3 cells on the right when present.
+    let used = 2 + 3 + 1 + if badge.is_some() { 3 } else { 0 };
     let avail = cols.saturating_sub(used + 1);
     let label = truncate(&row.label, avail);
     let label_len = label.chars().count();
@@ -497,9 +589,13 @@ fn render_item(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String
     };
     let text_len = label_len + detail.chars().count();
     let pad = cols.saturating_sub(used + text_len);
+    let badge = match badge {
+        Some((mark, colour)) => format!("{colour}{mark}{row_bg}  "),
+        None => String::new(),
+    };
 
     format!(
-        "{row_bg}{marker} {chip_bg}\u{1b}[38;5;{chip_fg}m {glyph} {RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{RESET}",
+        "{row_bg}{marker}{row_bg} {chip_bg}\u{1b}[38;5;{chip_fg}m {glyph} {RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{badge}{RESET}",
         " ".repeat(pad)
     )
 }
@@ -515,3 +611,4 @@ fn truncate(s: &str, max: usize) -> String {
     out.push('…');
     out
 }
+

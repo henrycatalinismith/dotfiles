@@ -4,6 +4,13 @@ pane_frame_style "full"
 show_startup_tips false
 theme "darkstar"
 
+attention {
+  // The sidebar shows these as badges, so the tab bar markers are redundant.
+  tab_markers false
+  // Report long-running shell commands as working/done like agents.
+  track_commands true
+}
+
 ui {
   pane_frames {
     rounded_corners true
@@ -28,7 +35,31 @@ keybinds {
     bind "Super Shift {" "Super {" { GoToPreviousTab; }
     bind "Super Shift }" "Super }" { GoToNextTab; }
     bind "Super t" { NewTab; }
-    bind "Super w" { CloseTab; }
+    // Via the sidebar so closing the last tab doesn't close the window.
+    bind "Super w" {
+      MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+        name "close-tab"
+        mode "navigator"
+      }
+    }
+    bind "Super 1" { GoToTab 1; }
+    bind "Super 2" { GoToTab 2; }
+    bind "Super 3" { GoToTab 3; }
+    bind "Super 4" { GoToTab 4; }
+    bind "Super 5" { GoToTab 5; }
+    bind "Super 6" { GoToTab 6; }
+    bind "Super 7" { GoToTab 7; }
+    bind "Super 8" { GoToTab 8; }
+    bind "Super 9" { GoToTab 9; }
+    bind "Super d" { NewPane "right"; }
+    bind "Super Shift d" { NewPane "down"; }
+    bind "Super Shift Enter" { ToggleFocusFullscreen; }
+    bind "Super Alt left" { MoveFocus "left"; }
+    bind "Super Alt right" { MoveFocus "right"; }
+    bind "Super Alt up" { MoveFocus "up"; }
+    bind "Super Alt down" { MoveFocus "down"; }
+    // Jump to whatever finished, failed or is waiting on you.
+    bind "Super j" { GoToNextAttention; }
     bind "Ctrl Tab" {
       MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
         name "next"
