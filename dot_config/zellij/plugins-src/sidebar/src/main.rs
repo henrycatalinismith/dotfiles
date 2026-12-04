@@ -1,0 +1,517 @@
+use std::collections::BTreeMap;
+use zellij_tile::prelude::*;
+
+const RESET: &str = "\u{1b}[0m";
+
+#[derive(Clone)]
+struct Row {
+    session: String,
+    tab_position: usize,
+    label: String,
+    detail: String,
+    is_current_session: bool,
+    is_active_tab: bool,
+    busy: bool,
+}
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const TICK: f64 = 0.1;
+/// Sessions and opencode status are polled every this many ticks.
+const POLL_EVERY: u32 = 10;
+/// opencode records a session as busy when its last busy time is newer than its last idle time.
+const BUSY_QUERY: &str = "sqlite3 -readonly ~/.local/share/opencode/opencode.db \
+    'select title from session_v2 where parent_id is null and time_busy > coalesce(time_idle, 0)'";
+
+enum Line {
+    Header(String, bool),
+    Item(usize),
+    Blank,
+}
+
+#[derive(Default)]
+struct Sidebar {
+    sessions: Vec<SessionInfo>,
+    current_tabs: Vec<TabInfo>,
+    current_panes: PaneManifest,
+    rows: Vec<Row>,
+    lines: Vec<Line>,
+    cursor: usize,
+    scroll: usize,
+    focused: bool,
+    permitted: bool,
+    plugin_id: u32,
+    session_name: Option<String>,
+    tab_had_terminals: bool,
+    /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab navigation.
+    navigator: bool,
+    /// Titles of opencode sessions that are currently working.
+    busy_titles: Vec<String>,
+    ticks: u32,
+}
+
+register_plugin!(Sidebar);
+
+impl ZellijPlugin for Sidebar {
+    fn load(&mut self, configuration: BTreeMap<String, String>) {
+        self.plugin_id = get_plugin_ids().plugin_id;
+        self.navigator = configuration.get("mode").map(String::as_str) == Some("navigator");
+        if self.navigator {
+            // If MessagePlugin had to launch us as a pane, get out of the way.
+            set_selectable(false);
+            hide_self();
+        }
+        request_permission(&[
+            PermissionType::ReadApplicationState,
+            PermissionType::ChangeApplicationState,
+            PermissionType::RunCommands,
+        ]);
+        subscribe(&[
+            EventType::SessionUpdate,
+            EventType::TabUpdate,
+            EventType::PaneUpdate,
+            EventType::Key,
+            EventType::Mouse,
+            EventType::PermissionRequestResult,
+            EventType::ModeUpdate,
+            EventType::Timer,
+            EventType::RunCommandResult,
+        ]);
+    }
+
+    fn update(&mut self, event: Event) -> bool {
+        match event {
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                self.permitted = true;
+                if self.navigator {
+                    hide_self();
+                } else {
+                    set_selectable(true);
+                }
+                self.refresh_sessions();
+                self.poll_busy();
+                set_timeout(TICK);
+                true
+            }
+            Event::Timer(_) => {
+                set_timeout(TICK);
+                self.ticks = self.ticks.wrapping_add(1);
+                if self.ticks % POLL_EVERY == 0 {
+                    self.refresh_sessions();
+                    self.poll_busy();
+                    return true;
+                }
+                self.rows.iter().any(|r| r.busy)
+            }
+            Event::RunCommandResult(Some(0), stdout, _, ctx) if ctx.contains_key("busy") => {
+                let busy: Vec<String> = String::from_utf8_lossy(&stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                if busy != self.busy_titles {
+                    self.busy_titles = busy;
+                    self.rebuild();
+                    return true;
+                }
+                false
+            }
+            Event::ModeUpdate(mode) => {
+                if mode.session_name != self.session_name {
+                    self.session_name = mode.session_name;
+                    self.rebuild();
+                    return true;
+                }
+                false
+            }
+            Event::SessionUpdate(sessions, _resurrectable) => {
+                // Zellij 0.46 only pushes the current session here unprompted;
+                // keep peers from the last explicit poll.
+                self.merge_sessions(sessions);
+                self.rebuild();
+                true
+            }
+            Event::TabUpdate(tabs) => {
+                self.current_tabs = tabs;
+                self.rebuild();
+                true
+            }
+            Event::PaneUpdate(panes) => {
+                let own_id = self.plugin_id;
+                self.focused = panes
+                    .panes
+                    .values()
+                    .flatten()
+                    .any(|p| p.is_plugin && p.is_focused && p.id == own_id);
+                self.close_tab_if_orphaned(&panes);
+                self.current_panes = panes;
+                self.rebuild();
+                true
+            }
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => false,
+        }
+    }
+
+    fn render(&mut self, rows: usize, cols: usize) {
+        if self.navigator {
+            return;
+        }
+        if !self.permitted {
+            println!("\n  Grant permissions to");
+            println!("  use the sidebar.");
+            return;
+        }
+        self.ensure_cursor_visible(rows);
+        let mut out = Vec::new();
+        for line in self.lines.iter().skip(self.scroll).take(rows) {
+            out.push(match line {
+                Line::Blank => String::new(),
+                Line::Header(name, current) => render_header(name, *current, cols),
+                Line::Item(i) => {
+                    let row = &self.rows[*i];
+                    let under_cursor = self.focused && self.cursor == *i;
+                    render_item(row, under_cursor, cols, self.ticks)
+                }
+            });
+        }
+        print!("{}", out.join("\n"));
+    }
+
+    fn pipe(&mut self, msg: PipeMessage) -> bool {
+        // Only the single navigator instance acts. With one instance per tab, each would
+        // react in turn as the previous one switched tabs, skipping ahead.
+        if !self.navigator {
+            return false;
+        }
+        let Ok((focused_tab, _)) = get_focused_pane_info() else {
+            return false;
+        };
+        match msg.name.as_str() {
+            "next" => self.step(focused_tab, 1),
+            "prev" => self.step(focused_tab, -1),
+            _ => {}
+        }
+        false
+    }
+}
+
+impl Sidebar {
+    /// Without this, closing the last terminal leaves a tab holding only the sidebar.
+    fn close_tab_if_orphaned(&mut self, panes: &PaneManifest) {
+        let own_id = self.plugin_id;
+        let Some((tab_position, tab_panes)) = panes
+            .panes
+            .iter()
+            .find(|(_, ps)| ps.iter().any(|p| p.is_plugin && p.id == own_id))
+        else {
+            return;
+        };
+        let has_terminals = tab_panes.iter().any(|p| !p.is_plugin);
+        if has_terminals {
+            self.tab_had_terminals = true;
+        } else if self.tab_had_terminals {
+            self.tab_had_terminals = false;
+            match self.current_tabs.iter().find(|t| t.position == *tab_position) {
+                Some(tab) => close_tab_with_id(tab.tab_id as u64),
+                None => close_tab_with_index(*tab_position),
+            }
+        }
+    }
+
+    fn poll_busy(&self) {
+        if self.navigator {
+            return;
+        }
+        let mut ctx = BTreeMap::new();
+        ctx.insert("busy".to_string(), String::new());
+        run_command(&["sh", "-c", BUSY_QUERY], ctx);
+    }
+
+    fn refresh_sessions(&mut self) {
+        if let Ok(snapshot) = get_session_list() {
+            self.sessions = snapshot.live_sessions;
+            self.rebuild();
+        }
+    }
+
+    fn merge_sessions(&mut self, incoming: Vec<SessionInfo>) {
+        for s in incoming {
+            match self.sessions.iter_mut().find(|e| e.name == s.name) {
+                Some(existing) => *existing = s,
+                None => self.sessions.push(s),
+            }
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let mut sessions = self.sessions.clone();
+        if let Some(current) = &self.session_name {
+            for s in sessions.iter_mut() {
+                s.is_current_session = &s.name == current;
+            }
+        }
+        sessions.sort_by_key(|s| s.creation_time);
+
+        // Prefer the fresher TabUpdate/PaneUpdate data for the session we are in.
+        for s in sessions.iter_mut().filter(|s| s.is_current_session) {
+            if !self.current_tabs.is_empty() {
+                s.tabs = self.current_tabs.clone();
+            }
+            if !self.current_panes.panes.is_empty() {
+                s.panes = self.current_panes.clone();
+            }
+        }
+
+        let previous = self.rows.get(self.cursor).map(|r| (r.session.clone(), r.tab_position));
+        self.rows.clear();
+        self.lines.clear();
+        for s in &sessions {
+            self.lines.push(Line::Blank);
+            self.lines.push(Line::Header(s.name.clone(), s.is_current_session));
+            let mut tabs = s.tabs.clone();
+            tabs.sort_by_key(|t| t.position);
+            for t in tabs {
+                let tab_panes = s.panes.panes.get(&t.position);
+                let (label, detail) = tab_label(&t, tab_panes);
+                let busy = tab_panes.is_some_and(|ps| {
+                    ps.iter().any(|p| {
+                        p.title
+                            .strip_prefix("OC | ")
+                            .is_some_and(|title| self.busy_titles.iter().any(|b| b == title))
+                    })
+                });
+                self.lines.push(Line::Item(self.rows.len()));
+                self.rows.push(Row {
+                    session: s.name.clone(),
+                    tab_position: t.position,
+                    label,
+                    detail,
+                    is_current_session: s.is_current_session,
+                    is_active_tab: t.active,
+                    busy,
+                });
+            }
+        }
+
+        let keep = previous.and_then(|p| {
+            self.rows.iter().position(|r| (r.session.clone(), r.tab_position) == p)
+        });
+        self.cursor = match keep {
+            Some(i) if self.focused => i,
+            _ => self
+                .rows
+                .iter()
+                .position(|r| r.is_current_session && r.is_active_tab)
+                .unwrap_or(0),
+        };
+    }
+
+    fn ensure_cursor_visible(&mut self, rows: usize) {
+        let Some(line_idx) = self
+            .lines
+            .iter()
+            .position(|l| matches!(l, Line::Item(i) if *i == self.cursor))
+        else {
+            return;
+        };
+        if line_idx < self.scroll {
+            self.scroll = line_idx.saturating_sub(1);
+        } else if rows > 0 && line_idx >= self.scroll + rows {
+            self.scroll = line_idx + 1 - rows;
+        }
+    }
+
+    /// Walks the sidebar order, so the last tab of one session leads into the next session.
+    fn step(&mut self, focused_tab: usize, delta: isize) {
+        let Some(here) = self
+            .rows
+            .iter()
+            .position(|r| r.is_current_session && r.tab_position == focused_tab)
+        else {
+            return;
+        };
+        let len = self.rows.len() as isize;
+        let target = (here as isize + delta).rem_euclid(len) as usize;
+        let target = if delta > 0 && self.rows[target].session != self.rows[here].session {
+            // Entering another session: land on its first tab.
+            self.rows.iter().position(|r| r.session == self.rows[target].session).unwrap_or(target)
+        } else {
+            target
+        };
+        self.activate(target);
+    }
+
+    fn activate(&self, i: usize) {
+        let Some(row) = self.rows.get(i) else { return };
+        if row.is_current_session {
+            switch_tab_to(row.tab_position as u32 + 1);
+        } else {
+            switch_session_with_focus(&row.session, Some(row.tab_position), None);
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyWithModifier) -> bool {
+        if !key.has_no_modifiers() {
+            return false;
+        }
+        match key.bare_key {
+            BareKey::Down | BareKey::Char('j') => {
+                if self.cursor + 1 < self.rows.len() {
+                    self.cursor += 1;
+                }
+            }
+            BareKey::Up | BareKey::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            BareKey::Enter => {
+                self.activate(self.cursor);
+                focus_previous_pane();
+            }
+            BareKey::Esc => focus_previous_pane(),
+            BareKey::Char('x') => {
+                if let Some(row) = self.rows.get(self.cursor) {
+                    if row.is_current_session {
+                        close_tab_with_index(row.tab_position);
+                    } else {
+                        let _ = kill_sessions(&[row.session.clone()]);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+        match mouse {
+            Mouse::LeftClick(line, _) => {
+                let idx = self.scroll + line.max(0) as usize;
+                if let Some(Line::Item(i)) = self.lines.get(idx) {
+                    let i = *i;
+                    // Hand focus back to this tab's terminal before switching away.
+                    focus_previous_pane();
+                    self.focused = false;
+                    self.cursor = i;
+                    self.activate(i);
+                    return true;
+                }
+                false
+            }
+            Mouse::ScrollUp(_) => {
+                self.scroll = self.scroll.saturating_sub(1);
+                true
+            }
+            Mouse::ScrollDown(_) => {
+                if self.scroll + 1 < self.lines.len() {
+                    self.scroll += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Rex labels a tab by what's running in it rather than by the tab name.
+fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String) {
+    let pane = panes.and_then(|panes| {
+        let candidates: Vec<&PaneInfo> = panes
+            .iter()
+            .filter(|p| !p.is_plugin && p.is_selectable && !p.is_suppressed)
+            .collect();
+        candidates
+            .iter()
+            .find(|p| p.is_focused && !p.is_floating)
+            .or_else(|| candidates.iter().find(|p| !p.is_floating))
+            .copied()
+    });
+
+    let user_named_tab = !tab.name.starts_with("Tab #");
+    let source = match pane {
+        Some(p) => p
+            .terminal_command
+            .clone()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| p.title.clone()),
+        None => tab.name.clone(),
+    };
+    let source = source.trim();
+    let (first, rest) = source.split_once(char::is_whitespace).unwrap_or((source, ""));
+    let program = first.rsplit('/').next().unwrap_or(first).to_string();
+
+    if program.is_empty() || program.starts_with("Pane #") {
+        return (tab.name.clone(), String::new());
+    }
+    let detail = if user_named_tab && !tab.name.eq_ignore_ascii_case(&program) {
+        tab.name.clone()
+    } else {
+        rest.trim().to_string()
+    };
+    (program, detail)
+}
+
+/// (glyph, chip background, glyph foreground) using 256-colour indices.
+fn icon_for(program: &str) -> (&'static str, u8, u8) {
+    match program {
+        "nvim" | "vim" | "vi" => ("\u{e6ae}", 32, 231),
+        "hx" | "helix" => ("\u{f0b5b}", 97, 231),
+        "lazygit" | "git" | "tig" | "chezmoi" => ("\u{f02a2}", 71, 231),
+        "opencode" => ("\u{f0a1e}", 166, 231),
+        "claude" => ("\u{f0a1e}", 173, 231),
+        "pnpm" | "npm" | "node" | "npx" | "yarn" | "bun" | "next" => ("\u{e71e}", 214, 16),
+        "nu" => ("\u{f489}", 30, 231),
+        "zsh" | "fish" | "bash" | "sh" => ("\u{f489}", 29, 231),
+        "ssh" | "mosh" => ("\u{f0318}", 60, 231),
+        "docker" | "lazydocker" => ("\u{f0868}", 33, 231),
+        "kubectl" | "k9s" => ("\u{f10fe}", 26, 231),
+        "htop" | "btop" | "top" => ("\u{f0128}", 160, 231),
+        _ => ("\u{f489}", 0, 250),
+    }
+}
+
+fn render_header(name: &str, current: bool, cols: usize) -> String {
+    let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
+    format!(" {style}{}{RESET}", truncate(name, cols.saturating_sub(2)))
+}
+
+fn render_item(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String {
+    let (glyph, chip_bg, chip_fg) = icon_for(&row.label);
+    let glyph = if row.busy { SPINNER[ticks as usize % SPINNER.len()] } else { glyph };
+    let highlighted = row.is_current_session && row.is_active_tab;
+    // Matches lazygit's darkstar selectedLineBgColor.
+    let row_bg = if highlighted { "\u{1b}[48;2;0;43;54m" } else { "\u{1b}[49m" };
+    let chip_bg = if chip_bg == 0 { row_bg.to_string() } else { format!("\u{1b}[48;5;{chip_bg}m") };
+    let _ = under_cursor;
+    let marker = " ";
+    let detail_fg = "\u{1b}[38;5;247m";
+    let label_fg = if under_cursor || highlighted { "\u{1b}[1;38;5;255m" } else { "\u{1b}[38;5;250m" };
+
+    // " ▕ G ▏ label detail" — chip is 3 cells wide, 2 cells of left padding, 1 gap.
+    let used = 2 + 3 + 1;
+    let avail = cols.saturating_sub(used + 1);
+    let label = truncate(&row.label, avail);
+    let label_len = label.chars().count();
+    let detail_room = avail.saturating_sub(label_len + 1);
+    let detail = if row.detail.is_empty() || detail_room < 3 {
+        String::new()
+    } else {
+        format!(" {}", truncate(&row.detail, detail_room))
+    };
+    let text_len = label_len + detail.chars().count();
+    let pad = cols.saturating_sub(used + text_len);
+
+    format!(
+        "{row_bg}{marker} {chip_bg}\u{1b}[38;5;{chip_fg}m {glyph} {RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{RESET}",
+        " ".repeat(pad)
+    )
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}

@@ -1,4 +1,4 @@
-default_layout "compact"
+default_layout "rex"
 default_mode "normal"
 pane_frame_style "full"
 show_startup_tips false
@@ -10,6 +10,13 @@ ui {
   }
 }
 
+// One headless sidebar instance per session handles Ctrl+Tab navigation.
+load_plugins {
+  "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+    mode "navigator"
+  }
+}
+
 keybinds {
   normal {
     unbind "Alt up"
@@ -18,16 +25,35 @@ keybinds {
     unbind "Alt left"
   }
   shared {
-    bind "Super Shift {" "Super {" "Ctrl Shift Tab" { GoToPreviousTab; }
-    bind "Super Shift }" "Super }" "Ctrl Tab" { GoToNextTab; }
+    bind "Super Shift {" "Super {" { GoToPreviousTab; }
+    bind "Super Shift }" "Super }" { GoToNextTab; }
     bind "Super t" { NewTab; }
     bind "Super w" { CloseTab; }
+    bind "Ctrl Tab" {
+      MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+        name "next"
+        mode "navigator"
+      }
+    }
+    bind "Ctrl Shift Tab" {
+      MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+        name "prev"
+        mode "navigator"
+      }
+    }
+    bind "Super Shift p" {
+      LaunchOrFocusPlugin "file:~/.config/zellij/plugins/rex-palette.wasm" {
+        floating true
+        move_to_focused_tab true
+      }
+    }
   }
 }
 
 terminal {
   font "Lilex"
   font_size 16
+  window_decorations false
   theme {
     foreground "#d4e5ea"
     background "#05181d"
