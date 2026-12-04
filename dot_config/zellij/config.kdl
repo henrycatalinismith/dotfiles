@@ -1,0 +1,29 @@
+default_layout "compact"
+default_mode "normal"
+pane_frame_style "full"
+show_startup_tips false
+theme "darkstar"
+
+ui {
+  pane_frames {
+    rounded_corners true
+  }
+}
+
+keybinds {
+  normal {
+    unbind "Alt up"
+    unbind "Alt down"
+    unbind "Alt right"
+    unbind "Alt left"
+  }
+  shared {
+    bind "Super Shift {" "Super {" "Ctrl Shift Tab" { GoToPreviousTab; }
+    bind "Super Shift }" "Super }" "Ctrl Tab" { GoToNextTab; }
+  }
+}
+
+terminal {
+  font "Lilex"
+  font_size 16
+}

@@ -1,6 +1,6 @@
 return {
   label = "dotfiles",
-  cwd   = "~/.config",
+  cwd   = "~/dotfiles",
   tabs  = {
     { command = { "hx" } },
     { command = { "opencode" } },

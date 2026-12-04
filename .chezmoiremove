@@ -3,7 +3,6 @@
 .config/zsh/conf.d/11-helix.zsh
 .config/alacritty
 .config/ghostty
-.config/zellij
 .config/rex/darkstar.toml
 .config/zsh/conf.d/40-syntax-highlighting.zsh
 .config/dock.sh
