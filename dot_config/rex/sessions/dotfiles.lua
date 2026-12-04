@@ -4,14 +4,6 @@ return {
   tabs  = {
     { command = { "hx" } },
     { command = { "opencode" } },
-    {
-      name  = "chezmoi",
-      cwd   = "~/dotfiles",
-      split = "right",
-      panes = {
-        { command = { "lazygit" } },
-        { name = "zsh" },
-      },
-    },
+    { command = { "lazygit" } },
   },
 }

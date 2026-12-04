@@ -1,0 +1,4 @@
+return {
+  label = "home",
+  cwd   = "~",
+}
