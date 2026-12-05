@@ -1,12 +1,12 @@
 # zellij-plugins
 
-Two Zellij plugins, `sidebar` and `palette`, that make Zellij feel like
+Three Zellij plugins, `sidebar`, `palette` and `dashboard`, that make Zellij feel like
 [Rex](https://superlogical.com) (Superlogical's terminal multiplexer). Rex is
 the reference: when in doubt about how something should behave, do what Rex
 does.
 
-`build.sh` builds both to wasm and installs them to
-`~/.config/zellij/plugins/rex-{sidebar,palette}.wasm`. chezmoi runs it
+`build.sh` builds them all to wasm and installs them to
+`~/.config/zellij/plugins/rex-{sidebar,palette,dashboard}.wasm`. chezmoi runs it
 whenever the source changes (`.chezmoiscripts/run_onchange_after_build-zellij-plugins.sh.tmpl`).
 This directory is in `.chezmoiignore`, so the source itself isn't installed.
 
@@ -44,11 +44,21 @@ These are deliberate. Don't simplify them away.
   `dot_config/zellij/layouts/rex.kdl`. Draws the list and handles mouse and
   keys when focused. Also closes its tab once the last terminal in it exits.
 - **sidebar, `mode "navigator"`, one per session**: hidden, loaded from
-  `load_plugins` in `config.kdl`. Receives `next`, `prev` and `close-tab`
+  `load_plugins` in `config.kdl`. Receives `next`, `prev`, `close-tab` and
+  `close-pane` (⌘W: closes the focused pane, or the tab if it's the last one)
   messages from keybinds and the palette. Only this one acts on messages:
   with one instance per tab reacting, each would act in turn as the previous
   one switched tabs.
 - **palette**: floating, launched by ⇧⌘P.
+- **dashboard**: a full-tab list of recent sessions (↑↓ / j k, Enter to open,
+  Esc for a fresh tab). It's the only tab of `layouts/dashboard.kdl`, which is
+  Zellij's `default_layout`, so it's what you see at startup. It also replaces
+  the last tab of the last session when you close it, and opens as a new tab
+  from the palette's "Dashboard". Opening a session from a dashboard that's
+  alone in its session deletes that throwaway session. The list comes from
+  `~/.local/state/zellij/recent-sessions`, which the navigator appends to once
+  per session visit (name and focused pane's cwd). Sessions that aren't
+  running anymore are recreated with `rex.kdl` in their last cwd.
 
 The plugin address and `mode "navigator"` must match exactly in three places
 or messages silently go nowhere: `load_plugins` and the keybinds in

@@ -1,7 +1,10 @@
-default_layout "rex"
+default_layout "dashboard"
 default_mode "normal"
 pane_frame_style "full"
 show_startup_tips false
+// Without this the first click on an unfocused pane only focuses it, so the
+// sidebar needs two clicks to switch tabs.
+mouse_click_through true
 theme "darkstar"
 
 attention {
@@ -36,11 +39,12 @@ keybinds {
     bind "Super Shift {" "Super {" { GoToPreviousTab; }
     bind "Super Shift }" "Super }" { GoToNextTab; }
     bind "Super t" { NewTab; }
-    // Via the sidebar so closing the last tab doesn't close the window.
+    // Closes the focused pane, or the tab if it's the last one. Via the sidebar so
+    // closing the last tab doesn't close the window.
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
     bind "Super w" {
       MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
-        name "close-tab"
+        name "close-pane"
         mode "navigator"
       }
     }

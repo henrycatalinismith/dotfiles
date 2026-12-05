@@ -25,7 +25,7 @@ const BUSY_QUERY: &str = "sqlite3 -readonly ~/.local/share/opencode/opencode.db 
 enum Line {
     Header(String, bool, AttentionStatus),
     Item(usize),
-    Blank,
+    Footer(bool),
 }
 
 #[derive(Default)]
@@ -47,11 +47,26 @@ struct Sidebar {
     /// Titles of opencode sessions that are currently working.
     busy_titles: Vec<String>,
     ticks: u32,
+    /// Foreground escapes for the theme's selected and unselected pane frames.
+    frame_selected: String,
+    frame_unselected: String,
+    /// Session whose visit the navigator has logged for the dashboard.
+    recorded: Option<String>,
 }
-
 /// Gives the client time to switch away before the session goes. Zellij.app's
 /// environment may not have Homebrew on PATH.
 const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
+/// Appends a visit to the log the dashboard reads, keeping it short.
+const RECORD_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/recent-sessions"; mkdir -p "$d"
+printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$f"
+tail -n 200 "$f" > "$f.tmp" && mv "$f.tmp" "$f""#;
+const DASHBOARD_TAB: &str = r#"layout {
+    tab name="Dashboard" {
+        pane borderless=true {
+            plugin location="file:~/.config/zellij/plugins/rex-dashboard.wasm"
+        }
+    }
+}"#;
 
 register_plugin!(Sidebar);
 
@@ -119,18 +134,25 @@ impl ZellijPlugin for Sidebar {
                 false
             }
             Event::ModeUpdate(mode) => {
+                let colours = &mode.style.colors;
+                let selected = fg_escape(colours.frame_selected.base);
+                let unselected = colours.frame_unselected.map(|f| fg_escape(f.base)).unwrap_or_default();
+                let restyled = selected != self.frame_selected || unselected != self.frame_unselected;
+                self.frame_selected = selected;
+                self.frame_unselected = unselected;
                 if mode.session_name != self.session_name {
                     self.session_name = mode.session_name;
                     self.rebuild();
                     return true;
                 }
-                false
+                restyled
             }
             Event::SessionUpdate(sessions, _resurrectable) => {
                 // Zellij 0.46 only pushes the current session here unprompted;
                 // keep peers from the last explicit poll.
                 self.merge_sessions(sessions);
                 self.rebuild();
+                self.record_visit();
                 true
             }
             Event::TabUpdate(tabs) => {
@@ -148,6 +170,7 @@ impl ZellijPlugin for Sidebar {
                 self.close_tab_if_orphaned(&panes);
                 self.current_panes = panes;
                 self.rebuild();
+                self.record_visit();
                 true
             }
             Event::Key(key) => self.handle_key(key),
@@ -165,16 +188,17 @@ impl ZellijPlugin for Sidebar {
         }
         self.ensure_cursor_visible(rows);
         let mut out = Vec::new();
+        let frame = |current: bool| if current { &self.frame_selected } else { &self.frame_unselected };
         for line in self.lines.iter().skip(self.scroll).take(rows) {
             out.push(match line {
-                Line::Blank => String::new(),
+                Line::Footer(current) => render_footer(frame(*current), cols),
                 Line::Header(name, current, status) => {
-                    render_header(name, *current, *status, cols, self.ticks)
+                    render_header(name, *current, *status, frame(*current), cols, self.ticks)
                 }
                 Line::Item(i) => {
                     let row = &self.rows[*i];
                     let under_cursor = self.focused && self.cursor == *i;
-                    render_item(row, under_cursor, cols, self.ticks)
+                    render_item(row, under_cursor, frame(row.is_current_session), cols, self.ticks)
                 }
             });
         }
@@ -182,18 +206,27 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn pipe(&mut self, msg: PipeMessage) -> bool {
+        eprintln!("DBG pipe name={} navigator={} focused={:?} rows={:?}", msg.name, self.navigator, get_focused_pane_info(), self.rows.iter().map(|r| (r.session.clone(), r.tab_position, r.is_current_session)).collect::<Vec<_>>());
         // Only the single navigator instance acts. With one instance per tab, each would
         // react in turn as the previous one switched tabs, skipping ahead.
         if !self.navigator {
             return false;
         }
-        let Ok((focused_tab, _)) = get_focused_pane_info() else {
+        let Ok((focused, _)) = get_focused_pane_info() else {
             return false;
         };
+        // That's really a tab ID, which drifts from the position once tabs have been closed.
+        let focused_tab = self
+            .current_tabs
+            .iter()
+            .find(|t| t.active)
+            .or_else(|| self.current_tabs.iter().find(|t| t.tab_id == focused))
+            .map_or(focused, |t| t.position);
         match msg.name.as_str() {
             "next" => self.step(focused_tab, 1),
             "prev" => self.step(focused_tab, -1),
             "close-tab" => self.close_tab(focused_tab),
+            "close-pane" => self.close_pane(focused_tab),
             _ => {}
         }
         false
@@ -203,6 +236,10 @@ impl ZellijPlugin for Sidebar {
 impl Sidebar {
     /// Without this, closing the last terminal leaves a tab holding only the sidebar.
     fn close_tab_if_orphaned(&mut self, panes: &PaneManifest) {
+        // The tab's own sidebar handles this; the navigator doing it too opens two dashboards.
+        if self.navigator {
+            return;
+        }
         let own_id = self.plugin_id;
         let Some((tab_position, tab_panes)) = panes
             .panes
@@ -217,6 +254,20 @@ impl Sidebar {
         } else if self.tab_had_terminals {
             self.tab_had_terminals = false;
             let tab_position = *tab_position;
+            self.close_tab(tab_position);
+        }
+    }
+
+    /// Closes the focused pane, or the whole tab via `close_tab` if it's the last terminal.
+    fn close_pane(&mut self, tab_position: usize) {
+        let terminals = self
+            .current_panes
+            .panes
+            .get(&tab_position)
+            .map_or(0, |ps| ps.iter().filter(|p| !p.is_plugin && !p.exited).count());
+        if terminals > 1 {
+            close_focus();
+        } else {
             self.close_tab(tab_position);
         }
     }
@@ -261,10 +312,33 @@ impl Sidebar {
                 run_command(&["sh", "-c", KILL_SCRIPT, "sh", &current], BTreeMap::new());
             }
             None => {
-                new_tab::<&str>(None, None);
+                new_tabs_with_layout(DASHBOARD_TAB);
                 close();
             }
         }
+    }
+
+    /// Logs this session for the dashboard's recent list, once per load. Zellij.app reloads
+    /// plugins on every session switch, so that's once per visit. Sessions holding only
+    /// the dashboard have no terminals and aren't logged.
+    fn record_visit(&mut self) {
+        if !self.navigator || !self.permitted {
+            return;
+        }
+        let Some(name) = self.sessions.iter().find(|s| s.is_current_session).map(|s| s.name.clone()) else {
+            return;
+        };
+        if self.recorded.as_ref() == Some(&name) {
+            return;
+        }
+        let mut terminals = self.current_panes.panes.values().flatten().filter(|p| !p.is_plugin && !p.is_floating);
+        let Some(pane) = terminals.clone().find(|p| p.is_focused).or_else(|| terminals.next()) else {
+            return;
+        };
+        let Ok(cwd) = get_pane_cwd(PaneId::Terminal(pane.id)) else { return };
+        let cwd = cwd.display().to_string();
+        run_command(&["sh", "-c", RECORD_SCRIPT, "sh", &name, &cwd], BTreeMap::new());
+        self.recorded = Some(name);
     }
 
     fn poll_busy(&self) {
@@ -315,7 +389,6 @@ impl Sidebar {
         self.rows.clear();
         self.lines.clear();
         for s in &sessions {
-            self.lines.push(Line::Blank);
             let header = self.lines.len();
             self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle));
             let mut session_status = AttentionStatus::Idle;
@@ -323,7 +396,7 @@ impl Sidebar {
             tabs.sort_by_key(|t| t.position);
             for t in tabs {
                 let tab_panes = s.panes.panes.get(&t.position);
-                let (label, detail) = tab_label(&t, tab_panes);
+                let (label, detail) = tab_label(&t, tab_panes, s.is_current_session);
                 let opencode_busy = tab_panes.is_some_and(|ps| {
                     ps.iter().any(|p| {
                         p.title
@@ -344,6 +417,7 @@ impl Sidebar {
                     status,
                 });
             }
+            self.lines.push(Line::Footer(s.is_current_session));
             // The header only summarises sessions you can't see the tabs of at a glance.
             if !s.is_current_session {
                 self.lines[header] = Line::Header(s.name.clone(), false, session_status);
@@ -468,7 +542,23 @@ impl Sidebar {
 }
 
 /// Rex labels a tab by what's running in it rather than by the tab name.
-fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String) {
+/// The pane's foreground process, for programs like lazygit that never set a pane title.
+/// Shells are skipped so their more informative titles still win.
+fn running_command(pane: &PaneInfo, current_session: bool) -> Option<String> {
+    if !current_session {
+        return None;
+    }
+    let args = get_pane_running_command(PaneId::Terminal(pane.id)).ok()?;
+    let first = args.first()?;
+    let program = first.rsplit('/').next().unwrap_or(first).trim_start_matches('-');
+    if program.is_empty() || matches!(program, "zsh" | "fish" | "bash" | "sh" | "nu") {
+        return None;
+    }
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    Some(format!("{program} {}", rest.join(" ")))
+}
+
+fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool) -> (String, String) {
     let pane = panes.and_then(|panes| {
         let candidates: Vec<&PaneInfo> = panes
             .iter()
@@ -483,15 +573,14 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String) {
 
     let user_named_tab = !tab.name.starts_with("Tab #");
     let source = match pane {
-        Some(p) => p
-            .terminal_command
-            .clone()
-            .filter(|c| !c.is_empty())
+        Some(p) => running_command(p, current_session)
+            .or_else(|| p.terminal_command.clone().filter(|c| !c.is_empty()))
             .unwrap_or_else(|| p.title.clone()),
         None => tab.name.clone(),
     };
     let source = source.trim();
     let (first, rest) = source.split_once(char::is_whitespace).unwrap_or((source, ""));
+    let first = first.strip_suffix(':').unwrap_or(first);
     let program = first.rsplit('/').next().unwrap_or(first).to_string();
 
     if program.is_empty() || program.starts_with("Pane #") {
@@ -510,7 +599,7 @@ fn icon_for(program: &str) -> (&'static str, u8, u8) {
     match program {
         "nvim" | "vim" | "vi" => ("\u{e6ae}", 32, 231),
         "hx" | "helix" => ("\u{f0b5b}", 97, 231),
-        "lazygit" | "git" | "tig" | "chezmoi" => ("\u{f02a2}", 71, 231),
+        "lazygit" | "git" | "tig" | "chezmoi" => ("\u{f440}", 71, 231),
         "opencode" => ("\u{f0a1e}", 166, 231),
         "claude" => ("\u{f0a1e}", 173, 231),
         "pnpm" | "npm" | "node" | "npx" | "yarn" | "bun" | "next" => ("\u{e71e}", 214, 16),
@@ -547,17 +636,41 @@ fn badge(status: AttentionStatus, ticks: u32) -> Option<(&'static str, &'static 
     }
 }
 
-fn render_header(name: &str, current: bool, status: AttentionStatus, cols: usize, ticks: u32) -> String {
-    let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
-    let Some((mark, colour)) = badge(status, ticks) else {
-        return format!(" {style}{}{RESET}", truncate(name, cols.saturating_sub(2)));
-    };
-    let name = truncate(name, cols.saturating_sub(5));
-    let pad = cols.saturating_sub(name.chars().count() + 4);
-    format!(" {style}{name}{RESET}{}{colour}{mark}{RESET}  ", " ".repeat(pad))
+fn fg_escape(colour: PaletteColor) -> String {
+    match colour {
+        PaletteColor::Rgb((r, g, b)) => format!("\u{1b}[38;2;{r};{g};{b}m"),
+        PaletteColor::EightBit(n) => format!("\u{1b}[38;5;{n}m"),
+    }
 }
 
-fn render_item(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String {
+/// "╭ name ─────── ✓ ╮": the session name and badge sit in the top edge like a pane title.
+fn render_header(name: &str, current: bool, status: AttentionStatus, border: &str, cols: usize, ticks: u32) -> String {
+    let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
+    let badge = badge(status, ticks);
+    // ╭ + space + name + space ... [space + badge + space] + ╮
+    let fixed = 4 + if badge.is_some() { 3 } else { 0 };
+    let name = truncate(name, cols.saturating_sub(fixed + 1));
+    let dashes = cols.saturating_sub(fixed + name.chars().count());
+    let badge = match badge {
+        Some((mark, colour)) => format!(" {colour}{mark}{border} "),
+        None => String::new(),
+    };
+    format!(
+        "{border}╭ {style}{name}{RESET}{border} {}{badge}╮{RESET}",
+        "─".repeat(dashes)
+    )
+}
+
+fn render_footer(border: &str, cols: usize) -> String {
+    format!("{border}╰{}╯{RESET}", "─".repeat(cols.saturating_sub(2)))
+}
+
+fn render_item(row: &Row, under_cursor: bool, border: &str, cols: usize, ticks: u32) -> String {
+    let inner = render_item_inner(row, under_cursor, cols.saturating_sub(2), ticks);
+    format!("{border}│{RESET}{inner}{border}│{RESET}")
+}
+
+fn render_item_inner(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String {
     let (glyph, chip_bg, chip_fg) = icon_for(&row.label);
     let highlighted = row.is_current_session && row.is_active_tab;
     // Matches lazygit's darkstar selectedLineBgColor.
@@ -568,15 +681,15 @@ fn render_item(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String
     } else {
         "\u{1b}[49m"
     };
-    let chip_bg = if chip_bg == 0 { row_bg.to_string() } else { format!("\u{1b}[48;5;{chip_bg}m") };
-    let marker = if highlighted { "\u{1b}[38;5;39m▎" } else { " " };
+    let glyph_fg = if chip_bg == 0 { chip_fg } else { chip_bg };
+    let chip = format!("{row_bg}\u{1b}[38;5;{glyph_fg}m {glyph} ");
     let detail_fg = "\u{1b}[38;5;247m";
     let label_fg = if under_cursor || highlighted { "\u{1b}[1;38;5;255m" } else { "\u{1b}[38;5;250m" };
     let badge = badge(row.status, ticks);
 
-    // "▎ G  label detail   ✓  " — chip is 3 cells wide, 2 cells of left padding, 1 gap,
-    // and the badge takes 3 cells on the right when present.
-    let used = 2 + 3 + 1 + if badge.is_some() { 3 } else { 0 };
+    // " G  label detail   ✓  " — chip is 3 cells wide so the glyph lines up with the
+    // session name, then 1 gap, and the badge takes 3 cells on the right when present.
+    let used = 3 + 1 + if badge.is_some() { 3 } else { 0 };
     let avail = cols.saturating_sub(used + 1);
     let label = truncate(&row.label, avail);
     let label_len = label.chars().count();
@@ -594,7 +707,7 @@ fn render_item(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String
     };
 
     format!(
-        "{row_bg}{marker}{row_bg} {chip_bg}\u{1b}[38;5;{chip_fg}m {glyph} {RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{badge}{RESET}",
+        "{chip}{RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{badge}{RESET}",
         " ".repeat(pad)
     )
 }

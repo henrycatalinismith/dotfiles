@@ -1,0 +1,17 @@
+// Zellij's startup layout: just the dashboard, with no sidebar. New tabs get
+// rex.kdl's sidebar via the same new_tab_template.
+layout {
+    new_tab_template {
+        pane split_direction="vertical" {
+            pane size=30 borderless=true {
+                plugin location="file:~/.config/zellij/plugins/rex-sidebar.wasm"
+            }
+            pane
+        }
+    }
+    tab name="Dashboard" {
+        pane borderless=true {
+            plugin location="file:~/.config/zellij/plugins/rex-dashboard.wasm"
+        }
+    }
+}

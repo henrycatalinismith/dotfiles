@@ -9,6 +9,13 @@ const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/re
 const WORKTREE_SCRIPT: &str = r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; exec worktree "$1" --repo "$2" 2>&1"#;
 // Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
 const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
+const DASHBOARD_TAB: &str = r#"layout {
+    tab name="Dashboard" {
+        pane borderless=true {
+            plugin location="file:~/.config/zellij/plugins/rex-dashboard.wasm"
+        }
+    }
+}"#;
 
 #[derive(Clone, PartialEq)]
 enum Action {
@@ -19,16 +26,16 @@ enum Action {
     NewTab,
     GoToDirectory,
     CloseTab,
-    KillSession,
+    CloseSession,
     ToggleFullscreen,
     ToggleFloating,
     Detach,
     SwitchSession(String),
     SwitchTab(String, usize, bool),
-    KillThisSession(String),
     OpenDirInTab(String),
     StartSession(usize),
     NewWorktree,
+    Dashboard,
 }
 
 /// A Rex session spec from ~/.config/rex/sessions/*.lua, so both apps share one list.
@@ -58,7 +65,6 @@ impl Item {
 enum Page {
     Root,
     Sessions,
-    KillSessions,
     Directories,
 }
 
@@ -66,7 +72,6 @@ enum Page {
 enum Prompt {
     RenameSession,
     RenameTab,
-    NewSession,
     NewWorktree,
 }
 
@@ -183,10 +188,8 @@ impl ZellijPlugin for Palette {
         let placeholder = match (self.prompt, self.page) {
             (Some(Prompt::RenameSession), _) => "New session name",
             (Some(Prompt::RenameTab), _) => "New tab name",
-            (Some(Prompt::NewSession), _) => "Name for the new session",
             (Some(Prompt::NewWorktree), _) => "Branch name for the new worktree",
             (_, Some(Page::Sessions)) => "Switch to session…",
-            (_, Some(Page::KillSessions)) => "Kill session…",
             (_, Some(Page::Directories)) => "Open directory in new tab…",
             _ => "Search commands, sessions, and tabs…",
         };
@@ -203,7 +206,6 @@ impl ZellijPlugin for Palette {
 
         if let Some(prompt) = self.prompt {
             let hint = match prompt {
-                Prompt::NewSession => "Enter to create and switch · Esc to go back".to_string(),
                 Prompt::NewWorktree => match self.focused_cwd() {
                     Some(cwd) => format!("Branches from {} · opens opencode + lazygit", tildify(&cwd)),
                     None => "Can't tell which folder the focused pane is in".to_string(),
@@ -256,6 +258,7 @@ impl Palette {
         let mut items = match page {
             Page::Root => {
                 let mut items = vec![
+                    Item::new("Dashboard", "", false, Action::Dashboard),
                     Item::new("Change Session…", "", true, Action::ChangeSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
                     Item::new("Rename Tab", "", true, Action::RenameTab),
@@ -263,7 +266,7 @@ impl Palette {
                     Item::new("New Tab", "", false, Action::NewTab),
                     Item::new("Go to Directory…", "", true, Action::GoToDirectory),
                     Item::new("Close Tab", "", false, Action::CloseTab),
-                    Item::new("Kill Session…", "", true, Action::KillSession),
+                    Item::new("Close Session", "", false, Action::CloseSession),
                     Item::new("Toggle Fullscreen", "", false, Action::ToggleFullscreen),
                     Item::new("Toggle Floating Panes", "", false, Action::ToggleFloating),
                     Item::new("Detach", "", false, Action::Detach),
@@ -271,13 +274,12 @@ impl Palette {
                 ];
                 items.extend(self.spec_items());
                 if !self.query.is_empty() {
-                    items.extend(self.session_items(false));
+                    items.extend(self.session_items());
                     items.extend(self.tab_items());
                 }
                 items
             }
-            Page::Sessions => self.session_items(false),
-            Page::KillSessions => self.session_items(true),
+            Page::Sessions => self.session_items(),
             Page::Directories => self
                 .dirs
                 .iter()
@@ -305,10 +307,9 @@ impl Palette {
         items
     }
 
-    fn session_items(&self, for_kill: bool) -> Vec<Item> {
+    fn session_items(&self) -> Vec<Item> {
         self.sessions
             .iter()
-            .filter(|s| !(for_kill && s.is_current_session))
             .map(|s| Item {
                 title: s.name.clone(),
                 detail: format!(
@@ -317,13 +318,9 @@ impl Palette {
                     if s.tabs.len() == 1 { "" } else { "s" },
                     if s.is_current_session { " · current" } else { "" }
                 ),
-                hint: if for_kill { String::new() } else { "session".into() },
+                hint: "session".into(),
                 submenu: false,
-                action: if for_kill {
-                    Action::KillThisSession(s.name.clone())
-                } else {
-                    Action::SwitchSession(s.name.clone())
-                },
+                action: Action::SwitchSession(s.name.clone()),
             })
             .collect()
     }
@@ -429,7 +426,7 @@ impl Palette {
                 .find(|t| t.active)
                 .map(|t| t.name.clone())
                 .unwrap_or_default(),
-            Prompt::NewSession | Prompt::NewWorktree => String::new(),
+            Prompt::NewWorktree => String::new(),
         };
         self.status = None;
         self.prompt = Some(prompt);
@@ -459,11 +456,6 @@ impl Palette {
                     rename_tab_with_id(tab.tab_id as u64, &value);
                 }
             }
-            Prompt::NewSession => switch_session_with_layout(
-                Some(&value),
-                LayoutInfo::Stringified(NEW_SESSION_LAYOUT.to_string()),
-                None,
-            ),
             Prompt::NewWorktree => {
                 let Some(cwd) = self.focused_cwd() else { return };
                 let mut env = BTreeMap::new();
@@ -489,11 +481,27 @@ impl Palette {
     fn run(&mut self, action: Action) {
         match action {
             Action::ChangeSession => return self.open_page(Page::Sessions),
-            Action::KillSession => return self.open_page(Page::KillSessions),
+            Action::CloseSession => {
+                close_self();
+                let other = self.sessions.iter().find(|s| !s.is_current_session);
+                match (self.current_session(), other) {
+                    (Some(current), Some(other)) => {
+                        let current = current.name.clone();
+                        switch_session(Some(&other.name));
+                        let _ = kill_sessions(&[current]);
+                    }
+                    _ => quit_zellij(),
+                }
+                return;
+            }
             Action::GoToDirectory => return self.open_page(Page::Directories),
             Action::RenameSession => return self.open_prompt(Prompt::RenameSession),
             Action::RenameTab => return self.open_prompt(Prompt::RenameTab),
-            Action::NewSession => return self.open_prompt(Prompt::NewSession),
+            Action::NewSession => switch_session_with_layout(
+                None,
+                LayoutInfo::Stringified(NEW_SESSION_LAYOUT.to_string()),
+                None,
+            ),
             Action::NewWorktree => return self.open_prompt(Prompt::NewWorktree),
             Action::StartSession(i) => {
                 if let Some(spec) = self.specs.get(i) {
@@ -502,6 +510,9 @@ impl Palette {
             }
             Action::NewTab => {
                 new_tab::<&str>(None, None);
+            }
+            Action::Dashboard => {
+                new_tabs_with_layout(DASHBOARD_TAB);
             }
             Action::CloseTab => {
                 // The sidebar's navigator keeps the last tab from closing the window.
@@ -531,9 +542,6 @@ impl Palette {
                 } else {
                     switch_session_with_focus(&session, Some(position), None);
                 }
-            }
-            Action::KillThisSession(name) => {
-                let _ = kill_sessions(&[name]);
             }
             Action::OpenDirInTab(dir) => {
                 let name = dir.rsplit('/').next().unwrap_or(&dir).to_string();
