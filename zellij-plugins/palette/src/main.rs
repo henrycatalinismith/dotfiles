@@ -601,6 +601,10 @@ impl Palette {
                     self.run(action);
                 }
             }
+            BareKey::Backspace if ctrl || key.has_modifiers(&[KeyModifier::Alt]) => {
+                self.delete_word_backward();
+            }
+            BareKey::Char('w') if ctrl => self.delete_word_backward(),
             BareKey::Backspace => {
                 if self.query.pop().is_none() && self.prompt.is_none() {
                     self.back();
@@ -614,6 +618,17 @@ impl Palette {
             _ => return false,
         }
         true
+    }
+
+    fn delete_word_backward(&mut self) {
+        let boundary = |c: char| c.is_whitespace() || matches!(c, '-' | '_' | '/');
+        while self.query.ends_with(boundary) {
+            self.query.pop();
+        }
+        while self.query.chars().last().is_some_and(|c| !boundary(c)) {
+            self.query.pop();
+        }
+        self.selected = 0;
     }
 
     fn move_selection(&mut self, delta: isize) {
