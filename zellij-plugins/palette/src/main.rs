@@ -248,7 +248,7 @@ impl Palette {
         let mut items = match page {
             Page::Root => {
                 let mut items = vec![
-                    Item::new("Change Session…", "", true, Action::ChangeSession),
+                    Item::new("Switch Session…", "", true, Action::ChangeSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
                     Item::new("Rename Tab", "", true, Action::RenameTab),
                     Item::new("New Session", "", true, Action::NewSession),
@@ -400,8 +400,7 @@ impl Palette {
                 format!(" {{ args {}; }}", quoted.join(" "))
             };
             layout.push_str(&format!(
-                "    tab name={}{focus} {{\n        pane command={} close_on_exit=true{args}\n    }}\n",
-                kdl_string(program),
+                "    tab{focus} {{\n        pane command={} close_on_exit=true{args}\n    }}\n",
                 kdl_string(program),
             ));
         }

@@ -15,14 +15,17 @@ This directory is in `.chezmoiignore`, so the source itself isn't installed.
 These are deliberate. Don't simplify them away.
 
 - **Tabs are labelled by what's running in them** (`hx`, `opencode`,
-  `lazygit`), with an icon chip, not by tab name. A tab name you set yourself
-  shows as the detail text.
+  `lazygit`), with an icon chip, not by tab name. If the program sets its own
+  pane title (opencode's `OC | session name`), that title replaces the label,
+  but the icon still comes from the program. Session specs don't name tabs.
+  A tab name you set yourself shows as the detail text.
 - **Every session and tab is in the sidebar** at once. Sessions sorted by
   creation time, oldest at the top. Clicking, Enter, or Ctrl+Tab / Ctrl+Shift+Tab move through
   them in sidebar order, crossing into the next session after its last tab.
 - **Status badges** at the right edge of each row come from Zellij's
-  attention tracking: spinner = working, ✓ done, ✗ failed, ● needs you,
-  • new output. The tab you're looking at never shows "new output". Other
+  attention tracking: ✓ done, ✗ failed, ● needs you, • new output. A working
+  tab shows a spinner in place of its icon instead (session headers still
+  show it as a badge). The tab you're looking at never shows "new output". Other
   sessions' headers show their most urgent status; the current session's
   header doesn't, since its tabs are visible.
 - **⌘W never closes the window.** Closing a session's last tab moves you to

@@ -7,23 +7,39 @@ const RESET: &str = "\u{1b}[0m";
 struct Row {
     session: String,
     tab_position: usize,
+    program: String,
     label: String,
     detail: String,
     is_current_session: bool,
     is_active_tab: bool,
     status: AttentionStatus,
+    /// An opencode session that finished while you weren't looking at it.
+    ready: bool,
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TICK: f64 = 0.1;
 /// Sessions and opencode status are polled every this many ticks.
 const POLL_EVERY: u32 = 10;
-/// opencode records a session as busy when its last busy time is newer than its last idle time.
-const BUSY_QUERY: &str = "sqlite3 -readonly ~/.local/share/opencode/opencode.db \
-    'select title from session_v2 where parent_id is null and time_busy > coalesce(time_idle, 0)'";
+/// A working opencode session keeps updating after its last idle time. Idle sessions can
+/// get a few trailing writes just after going idle, hence the one-second allowance.
+/// Prints `B|I <tab> title <tab> time_idle` per session, then `S <tab> title <tab> seen` from
+/// the log of when each session's tab was last looked at.
+const BUSY_QUERY: &str = r#"t=$(printf '\t'); sqlite3 -readonly -separator "$t" ~/.local/share/opencode/opencode.db \
+    "select case when time_updated > coalesce(time_idle, 0) + 1000 then 'B' else 'I' end, title, \
+    coalesce(time_idle, 0) from session_v2 where parent_id is null and time_archived is null"
+f="$HOME/.local/state/zellij/opencode-seen"; [ -f "$f" ] && awk '{print "S\t" $0}' "$f"; true"#;
+/// Records that an opencode session's tab has just been looked at, so it's no longer ready.
+const SEEN_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/opencode-seen"; mkdir -p "$d"; touch "$f"
+now=$(( $(date +%s) * 1000 + 999 )); t=$(printf '\t')
+# An empty title holds the baseline for sessions never looked at, such as renamed ones.
+grep -q "^$t" "$f" || printf '\t%s\n' "$now" >> "$f"
+awk -F'\t' -v t="$1" '$1 != t' "$f" > "$f.tmp"
+printf '%s\t%s\n' "$1" "$now" >> "$f.tmp" && mv "$f.tmp" "$f""#;
+const READY_FG: &str = "\u{1b}[38;5;75m";
 
 enum Line {
-    Header(String, bool, AttentionStatus),
+    Header(String, bool, AttentionStatus, usize),
     Item(usize),
     Footer(bool),
 }
@@ -46,6 +62,9 @@ struct Sidebar {
     navigator: bool,
     /// Titles of opencode sessions that are currently working.
     busy_titles: Vec<String>,
+    /// When each opencode session last went idle, and when its tab was last looked at (ms).
+    idle_at: BTreeMap<String, u64>,
+    seen_at: BTreeMap<String, u64>,
     ticks: u32,
     /// Foreground escapes for the theme's selected and unselected pane frames.
     frame_selected: String,
@@ -124,12 +143,28 @@ impl ZellijPlugin for Sidebar {
                 self.rows.iter().any(|r| r.status == AttentionStatus::Working)
             }
             Event::RunCommandResult(Some(0), stdout, _, ctx) if ctx.contains_key("busy") => {
-                let busy: Vec<String> = String::from_utf8_lossy(&stdout)
-                    .lines()
-                    .map(str::to_string)
-                    .collect();
-                if busy != self.busy_titles {
+                let mut busy = Vec::new();
+                let mut idle_at = BTreeMap::new();
+                let mut seen_at = BTreeMap::new();
+                for line in String::from_utf8_lossy(&stdout).lines() {
+                    let mut f = line.splitn(3, '\t');
+                    let (Some(kind), Some(title), Some(ms)) = (f.next(), f.next(), f.next()) else { continue };
+                    let ms = ms.trim().parse().unwrap_or(0);
+                    match kind {
+                        "B" => busy.push(title.to_string()),
+                        "I" => {
+                            idle_at.insert(title.to_string(), ms);
+                        }
+                        "S" => {
+                            seen_at.insert(title.to_string(), ms);
+                        }
+                        _ => {}
+                    }
+                }
+                if busy != self.busy_titles || idle_at != self.idle_at || seen_at != self.seen_at {
                     self.busy_titles = busy;
+                    self.idle_at = idle_at;
+                    self.seen_at = seen_at;
                     self.rebuild();
                     return true;
                 }
@@ -197,8 +232,8 @@ impl ZellijPlugin for Sidebar {
         for line in self.lines.iter().skip(self.scroll).take(rows) {
             out.push(match line {
                 Line::Footer(current) => render_footer(frame(*current), cols),
-                Line::Header(name, current, status) => {
-                    render_header(name, *current, *status, frame(*current), cols, self.ticks)
+                Line::Header(name, current, status, ready) => {
+                    render_header(name, *current, *status, *ready, frame(*current), cols, self.ticks)
                 }
                 Line::Item(i) => {
                     let row = &self.rows[*i];
@@ -363,6 +398,56 @@ impl Sidebar {
         run_command(&["sh", "-c", BUSY_QUERY], ctx);
     }
 
+    /// opencode cuts long pane titles short with "…", so match those by prefix.
+    fn full_title(&self, pane_title: &str) -> String {
+        let Some(prefix) = pane_title.strip_suffix('…') else { return pane_title.to_string() };
+        self.idle_at
+            .keys()
+            .chain(&self.busy_titles)
+            .find(|t| t.starts_with(prefix))
+            .cloned()
+            .unwrap_or_else(|| pane_title.to_string())
+    }
+
+    /// Sessions never looked at (e.g. renamed since) fall back to when tracking began.
+    fn is_ready(&self, title: &str) -> bool {
+        let title = &self.full_title(title);
+        let seen = self.seen_at.get(title).or_else(|| self.seen_at.get(""));
+        !self.busy_titles.iter().any(|b| b == title)
+            && seen.is_some_and(|seen| self.idle_at.get(title).is_some_and(|idle| idle > seen))
+    }
+
+    /// The sidebar in the tab you're looking at records its opencode sessions as seen.
+    fn mark_seen(&mut self) {
+        if self.navigator || !self.permitted || self.session_name.is_none() {
+            return;
+        }
+        let own_id = self.plugin_id;
+        let Some((position, panes)) = self
+            .current_panes
+            .panes
+            .iter()
+            .find(|(_, ps)| ps.iter().any(|p| p.is_plugin && p.id == own_id))
+        else {
+            return;
+        };
+        if !self.current_tabs.iter().any(|t| t.position == *position && t.active) {
+            return;
+        }
+        let titles: Vec<String> = panes
+            .iter()
+            .filter_map(|p| p.title.strip_prefix("OC | ").map(|t| self.full_title(t)))
+            .collect();
+        for title in titles {
+            let idle = self.idle_at.get(&title).copied().unwrap_or(0);
+            if self.seen_at.get(&title).is_some_and(|seen| *seen >= idle) {
+                continue;
+            }
+            self.seen_at.insert(title.clone(), idle);
+            run_command(&["sh", "-c", SEEN_SCRIPT, "sh", &title], BTreeMap::new());
+        }
+    }
+
     fn refresh_sessions(&mut self) {
         if let Ok(snapshot) = get_session_list() {
             self.sessions = snapshot.live_sessions;
@@ -404,39 +489,48 @@ impl Sidebar {
         self.lines.clear();
         for s in &sessions {
             let header = self.lines.len();
-            self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle));
+            self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle, 0));
             let mut session_status = AttentionStatus::Idle;
+            let mut ready_count = 0;
             let mut tabs = s.tabs.clone();
             tabs.sort_by_key(|t| t.position);
             for t in tabs {
                 let tab_panes = s.panes.panes.get(&t.position);
-                let (label, detail) = tab_label(&t, tab_panes, s.is_current_session);
+                let (program, label, detail) = tab_label(&t, tab_panes, s.is_current_session);
                 let opencode_busy = tab_panes.is_some_and(|ps| {
                     ps.iter().any(|p| {
                         p.title
                             .strip_prefix("OC | ")
-                            .is_some_and(|title| self.busy_titles.iter().any(|b| b == title))
+                            .is_some_and(|title| self.busy_titles.contains(&self.full_title(title)))
                     })
                 });
                 let status = tab_status(&t, opencode_busy);
                 session_status = session_status.max(status);
+                let watching = s.is_current_session && t.active;
+                let ready = !watching
+                    && tab_panes.is_some_and(|ps| {
+                        ps.iter().any(|p| p.title.strip_prefix("OC | ").is_some_and(|title| self.is_ready(title)))
+                    });
+                ready_count += ready as usize;
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
                     session: s.name.clone(),
                     tab_position: t.position,
+                    program,
                     label,
                     detail,
                     is_current_session: s.is_current_session,
                     is_active_tab: t.active,
                     status,
+                    ready,
                 });
             }
             self.lines.push(Line::Footer(s.is_current_session));
-            // The header only summarises sessions you can't see the tabs of at a glance.
-            if !s.is_current_session {
-                self.lines[header] = Line::Header(s.name.clone(), false, session_status);
-            }
+            // The status badge only summarises sessions you can't see the tabs of at a glance.
+            let status = if s.is_current_session { AttentionStatus::Idle } else { session_status };
+            self.lines[header] = Line::Header(s.name.clone(), s.is_current_session, status, ready_count);
         }
+        self.mark_seen();
 
         let keep = previous.and_then(|p| {
             self.rows.iter().position(|r| (r.session.clone(), r.tab_position) == p)
@@ -572,7 +666,8 @@ fn running_command(pane: &PaneInfo, current_session: bool) -> Option<String> {
     Some(format!("{program} {}", rest.join(" ")))
 }
 
-fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool) -> (String, String) {
+/// Returns (program for the icon, label, detail).
+fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool) -> (String, String, String) {
     let pane = panes.and_then(|panes| {
         let candidates: Vec<&PaneInfo> = panes
             .iter()
@@ -586,11 +681,18 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool
     });
 
     let user_named_tab = !tab.name.starts_with("Tab #");
-    let source = match pane {
-        Some(p) => running_command(p, current_session)
-            .or_else(|| p.terminal_command.clone().filter(|c| !c.is_empty()))
-            .unwrap_or_else(|| p.title.clone()),
-        None => tab.name.clone(),
+    // opencode started from a shell in a background session: only its title says what it is.
+    if let Some(title) = pane.and_then(|p| p.title.trim().strip_prefix("OC | ")) {
+        let detail = if user_named_tab && !tab.name.eq_ignore_ascii_case(title) { tab.name.clone() } else { String::new() };
+        return ("opencode".to_string(), title.to_string(), detail);
+    }
+    let command = pane.and_then(|p| {
+        running_command(p, current_session).or_else(|| p.terminal_command.clone().filter(|c| !c.is_empty()))
+    });
+    let source = match (pane, &command) {
+        (_, Some(c)) => c.clone(),
+        (Some(p), None) => p.title.clone(),
+        (None, None) => tab.name.clone(),
     };
     let source = source.trim();
     let (first, rest) = source.split_once(char::is_whitespace).unwrap_or((source, ""));
@@ -598,14 +700,35 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool
     let program = first.rsplit('/').next().unwrap_or(first).to_string();
 
     if program.is_empty() || program.starts_with("Pane #") {
-        return (tab.name.clone(), String::new());
+        return (String::new(), tab.name.clone(), String::new());
     }
-    let detail = if user_named_tab && !tab.name.eq_ignore_ascii_case(&program) {
+    // A title the program set itself (e.g. opencode's session name) replaces the program name.
+    let title = pane
+        .filter(|_| command.is_some())
+        .map(|p| {
+            let t = p.title.trim();
+            t.strip_prefix("OC | ").unwrap_or(t)
+        })
+        .filter(|t| program_title(t, source, &program));
+    let label = title.map(str::to_string).unwrap_or_else(|| program.clone());
+    let detail = if user_named_tab && !tab.name.eq_ignore_ascii_case(&label) && !tab.name.eq_ignore_ascii_case(&program) {
         tab.name.clone()
+    } else if title.is_some() {
+        String::new()
     } else {
         rest.trim().to_string()
     };
-    (program, detail)
+    (program, label, detail)
+}
+
+fn program_title(title: &str, command: &str, program: &str) -> bool {
+    !title.is_empty()
+        && !title.starts_with("Pane #")
+        && !title.starts_with('~')
+        && !title.starts_with('/')
+        && title != command
+        && !title.eq_ignore_ascii_case(program)
+        && !title.starts_with(&format!("{program} "))
 }
 
 /// (glyph, chip background, glyph foreground) using 256-colour indices.
@@ -631,9 +754,9 @@ fn icon_for(program: &str) -> (&'static str, u8, u8) {
 fn tab_status(tab: &TabInfo, opencode_busy: bool) -> AttentionStatus {
     let status = if tab.attention.muted { AttentionStatus::Idle } else { tab.attention.status };
     match status {
+        s if opencode_busy && s < AttentionStatus::Working => AttentionStatus::Working,
         // The tab you're looking at doesn't need to tell you it has new output.
         AttentionStatus::NewOutput | AttentionStatus::Quiet if tab.active => AttentionStatus::Idle,
-        s if opencode_busy && s < AttentionStatus::Working => AttentionStatus::Working,
         s => s,
     }
 }
@@ -658,19 +781,32 @@ fn fg_escape(colour: PaletteColor) -> String {
 }
 
 /// "╭ name ─────── ✓ ╮": the session name and badge sit in the top edge like a pane title.
-fn render_header(name: &str, current: bool, status: AttentionStatus, border: &str, cols: usize, ticks: u32) -> String {
+fn render_header(
+    name: &str,
+    current: bool,
+    status: AttentionStatus,
+    ready: usize,
+    border: &str,
+    cols: usize,
+    ticks: u32,
+) -> String {
     let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
     let badge = badge(status, ticks);
-    // ╭ + space + name + space ... [space + badge + space] + ╮
-    let fixed = 4 + if badge.is_some() { 3 } else { 0 };
+    let count = if ready > 0 { format!("[{ready}]") } else { String::new() };
+    // ╭ + space + name + space ... [space + count] [space + badge] + space + ╮
+    let count_len = if count.is_empty() { 0 } else { count.chars().count() + 1 };
+    let fixed = 4 + count_len + if badge.is_some() { 3 } else if count_len > 0 { 1 } else { 0 };
     let name = truncate(name, cols.saturating_sub(fixed + 1));
     let dashes = cols.saturating_sub(fixed + name.chars().count());
     let badge = match badge {
         Some((mark, colour)) => format!(" {colour}{mark}{border} "),
         None => String::new(),
     };
+    let count = if count.is_empty() { count } else { format!(" {READY_FG}{count}{border}") };
+    // Without a badge the count needs its own trailing space before the corner.
+    let badge = if badge.is_empty() && !count.is_empty() { " ".to_string() } else { badge };
     format!(
-        "{border}╭ {style}{name}{RESET}{border} {}{badge}╮{RESET}",
+        "{border}╭ {style}{name}{RESET}{border} {}{count}{badge}╮{RESET}",
         "─".repeat(dashes)
     )
 }
@@ -685,7 +821,7 @@ fn render_item(row: &Row, under_cursor: bool, border: &str, cols: usize, ticks: 
 }
 
 fn render_item_inner(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String {
-    let (glyph, chip_bg, chip_fg) = icon_for(&row.label);
+    let (glyph, chip_bg, chip_fg) = icon_for(&row.program);
     let highlighted = row.is_current_session && row.is_active_tab;
     // Matches lazygit's darkstar selectedLineBgColor.
     let row_bg = if highlighted {
@@ -696,10 +832,19 @@ fn render_item_inner(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> 
         "\u{1b}[49m"
     };
     let glyph_fg = if chip_bg == 0 { chip_fg } else { chip_bg };
+    // A working tab's spinner replaces its icon rather than sitting at the right edge.
+    let working = row.status == AttentionStatus::Working;
+    let glyph = if working { SPINNER[ticks as usize % SPINNER.len()] } else { glyph };
     let chip = format!("{row_bg}\u{1b}[38;5;{glyph_fg}m {glyph} ");
     let detail_fg = "\u{1b}[38;5;247m";
-    let label_fg = if under_cursor || highlighted { "\u{1b}[1;38;5;255m" } else { "\u{1b}[38;5;250m" };
-    let badge = badge(row.status, ticks);
+    let label_fg = if row.ready {
+        READY_FG
+    } else if under_cursor || highlighted {
+        "\u{1b}[1;38;5;255m"
+    } else {
+        "\u{1b}[38;5;250m"
+    };
+    let badge = if working { None } else { badge(row.status, ticks) };
 
     // " G  label detail   ✓  " — chip is 3 cells wide so the glyph lines up with the
     // session name, then 1 gap, and the badge takes 3 cells on the right when present.

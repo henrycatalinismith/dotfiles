@@ -1,0 +1,9 @@
+// A new tab with the sidebar and opencode running. Opened by Super o.
+layout {
+    pane split_direction="vertical" {
+        pane size=30 borderless=true {
+            plugin location="file:~/.config/zellij/plugins/rex-sidebar.wasm"
+        }
+        pane command="opencode" focus=true
+    }
+}

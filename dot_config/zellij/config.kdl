@@ -39,6 +39,7 @@ keybinds {
     bind "Super Shift {" "Super {" { GoToPreviousTab; }
     bind "Super Shift }" "Super }" { GoToNextTab; }
     bind "Super t" { NewTab; }
+    bind "Super o" { NewTab { layout "opencode"; name "opencode"; }; }
     // Closes the focused pane, or the tab if it's the last one. Via the sidebar so
     // closing the last tab doesn't close the window.
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
