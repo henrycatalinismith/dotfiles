@@ -75,6 +75,9 @@ struct Sidebar {
     /// Row under the mouse, which shows a close button.
     hovered: Option<usize>,
     cols: usize,
+    /// Pane height, whose last line holds the command palette button.
+    height: usize,
+    palette_hovered: bool,
 }
 /// Closes a tab in another session. Zellij.app's environment may not have Homebrew on PATH.
 const CLOSE_TAB_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action close-tab-by-id "$2""#;
@@ -83,6 +86,8 @@ const CLOSE_TAB_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --sessi
 /// Homebrew on PATH.
 const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.2; zellij delete-session --force "$1"
 zellij -s "$2" pipe --name sessions-changed -- x </dev/null"#;
+/// Same as the Super Shift p bind. Zellij.app's environment may not have Homebrew on PATH.
+const OPEN_PALETTE_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action launch-or-focus-plugin --floating --move-to-focused-tab file:~/.config/zellij/plugins/palette.wasm"#;
 /// Appends a visit to the log the dashboard reads, keeping it short.
 const RECORD_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/recent-sessions"; mkdir -p "$d"
 printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$f"
@@ -232,6 +237,8 @@ impl ZellijPlugin for Sidebar {
         if self.navigator || self.frame_selected.is_empty() || (!self.permitted && self.rows.is_empty()) {
             return;
         }
+        self.height = rows;
+        let rows = rows.saturating_sub(1);
         self.ensure_cursor_visible(rows);
         self.cols = cols;
         let mut out = Vec::new();
@@ -249,6 +256,11 @@ impl ZellijPlugin for Sidebar {
                     render_item(row, under_cursor, hovered, frame(row.is_current_session), cols, self.ticks)
                 }
             });
+        }
+        if self.height > 0 {
+            out.resize(rows, String::new());
+            let style = if self.palette_hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
+            out.push(format!(" {style}⌘{RESET}"));
         }
         print!("{}", out.join("\n"));
     }
@@ -628,7 +640,14 @@ impl Sidebar {
         true
     }
 
+    fn is_palette_button(&self, line: isize, col: usize) -> bool {
+        self.height > 0 && line == self.height as isize - 1 && col < 3
+    }
+
     fn item_at(&self, line: isize) -> Option<usize> {
+        if self.height > 0 && line >= self.height as isize - 1 {
+            return None;
+        }
         match self.lines.get(self.scroll + line.max(0) as usize) {
             Some(Line::Item(i)) => Some(*i),
             _ => None,
@@ -647,11 +666,18 @@ impl Sidebar {
 
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
         match mouse {
-            Mouse::Hover(line, _) => {
-                let hovered = self.item_at(line);
-                let changed = hovered != self.hovered;
+            Mouse::Hover(line, col) => {
+                let palette = self.is_palette_button(line, col);
+                let hovered = if palette { None } else { self.item_at(line) };
+                let changed = hovered != self.hovered || palette != self.palette_hovered;
                 self.hovered = hovered;
+                self.palette_hovered = palette;
                 changed
+            }
+            Mouse::LeftClick(line, col) if self.is_palette_button(line, col) => {
+                let session = self.session_name.clone().unwrap_or_default();
+                run_command(&["sh", "-c", OPEN_PALETTE_SCRIPT, "sh", &session], BTreeMap::new());
+                true
             }
             Mouse::LeftClick(line, col) => {
                 if let Some(i) = self.item_at(line) {

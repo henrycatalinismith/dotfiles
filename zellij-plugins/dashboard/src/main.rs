@@ -197,7 +197,7 @@ impl Dashboard {
         } else {
             switch_session_with_layout(
                 Some(&name),
-                LayoutInfo::File(name.clone(), LayoutMetadata::default()),
+                LayoutInfo::File(format!("{name}.kdl"), LayoutMetadata::default()),
                 Some(PathBuf::from(&cwd)),
             );
         }

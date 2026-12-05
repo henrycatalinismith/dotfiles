@@ -72,6 +72,8 @@ struct Palette {
     panes: PaneManifest,
     /// Last (x, y, width, height) sent to Zellij, so layout updates don't loop.
     placed: Option<(usize, usize, usize, usize)>,
+    /// Index of the first item drawn on the last render, for mapping clicks to items.
+    list_start: usize,
 }
 
 register_plugin!(Palette);
@@ -89,6 +91,7 @@ impl ZellijPlugin for Palette {
             EventType::TabUpdate,
             EventType::PaneUpdate,
             EventType::Key,
+            EventType::Mouse,
             EventType::PermissionRequestResult,
             EventType::RunCommandResult,
         ]);
@@ -128,6 +131,7 @@ impl ZellijPlugin for Palette {
                 true
             }
             Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             _ => false,
         }
     }
@@ -163,6 +167,7 @@ impl ZellijPlugin for Palette {
         let items = self.items();
         let list_rows = rows.saturating_sub(2);
         let start = if self.selected >= list_rows { self.selected + 1 - list_rows } else { 0 };
+        self.list_start = start;
         for (i, item) in items.iter().enumerate().skip(start).take(list_rows) {
             out.push(render_item(item, i == self.selected, cols));
         }
@@ -306,7 +311,7 @@ impl Palette {
         }
         switch_session_with_layout(
             Some(&spec.label),
-            LayoutInfo::File(spec.label.clone(), LayoutMetadata::default()),
+            LayoutInfo::File(format!("{}.kdl", spec.label), LayoutMetadata::default()),
             Some(PathBuf::from(&spec.cwd)),
         );
     }
@@ -479,6 +484,43 @@ impl Palette {
         true
     }
 
+    /// Maps a pane line to an item index; the first two lines are the input and divider.
+    fn item_at(&self, line: isize) -> Option<usize> {
+        if self.prompt.is_some() || line < 2 {
+            return None;
+        }
+        let index = self.list_start + (line - 2) as usize;
+        (index < self.items().len()).then_some(index)
+    }
+
+    fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+        match mouse {
+            Mouse::Hover(line, _) => match self.item_at(line) {
+                Some(index) if index != self.selected => {
+                    self.selected = index;
+                    true
+                }
+                _ => false,
+            },
+            Mouse::LeftClick(line, _) => {
+                let Some(index) = self.item_at(line) else { return false };
+                self.selected = index;
+                let action = self.items()[index].action.clone();
+                self.run(action);
+                true
+            }
+            Mouse::ScrollUp(_) => {
+                self.move_selection(-1);
+                true
+            }
+            Mouse::ScrollDown(_) => {
+                self.move_selection(1);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn delete_word_backward(&mut self) {
         let boundary = |c: char| c.is_whitespace() || matches!(c, '-' | '_' | '/');
         while self.query.ends_with(boundary) {
@@ -501,7 +543,8 @@ impl Palette {
 
 fn render_item(item: &Item, selected: bool, cols: usize) -> String {
     let (bg, fg, dim) = if selected {
-        ("\u{1b}[48;5;26m", "\u{1b}[38;5;231m", "\u{1b}[38;5;153m")
+        // Matches the sidebar's highlighted row and lazygit's darkstar selectedLineBgColor.
+        ("\u{1b}[48;2;0;43;54m", "\u{1b}[1;38;5;255m", "\u{1b}[22;38;5;247m")
     } else {
         ("", "\u{1b}[38;5;252m", "\u{1b}[38;5;243m")
     };
