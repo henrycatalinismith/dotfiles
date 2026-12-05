@@ -42,14 +42,15 @@ struct Sidebar {
     plugin_id: u32,
     session_name: Option<String>,
     tab_had_terminals: bool,
-    /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab navigation.
+    /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab and ⌘W.
     navigator: bool,
     /// Titles of opencode sessions that are currently working.
     busy_titles: Vec<String>,
     ticks: u32,
 }
 
-/// Gives the client time to switch away before the session goes.
+/// Gives the client time to switch away before the session goes. Zellij.app's
+/// environment may not have Homebrew on PATH.
 const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
 
 register_plugin!(Sidebar);
