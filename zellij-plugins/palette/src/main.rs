@@ -256,10 +256,6 @@ impl Palette {
                     Item::new("Go to Directory…", "", true, Action::GoToDirectory),
                     Item::new("Close Tab", "", false, Action::CloseTab),
                     Item::new("Close Session", "", false, Action::CloseSession),
-                    Item::new("Toggle Fullscreen", "", false, Action::ToggleFullscreen),
-                    Item::new("Toggle Floating Panes", "", false, Action::ToggleFloating),
-                    Item::new("Detach", "", false, Action::Detach),
-                    Item::new("New Worktree…", "git", true, Action::NewWorktree),
                 ];
                 if !self.query.is_empty() {
                     items.extend(self.session_items());
