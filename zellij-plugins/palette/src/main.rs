@@ -90,6 +90,8 @@ struct Palette {
     panes: PaneManifest,
     /// Shown under the prompt while a background command runs or after it fails.
     status: Option<String>,
+    /// Last (x, y, width, height) sent to Zellij, so layout updates don't loop.
+    placed: Option<(usize, usize, usize, usize)>,
 }
 
 register_plugin!(Palette);
@@ -121,16 +123,7 @@ impl ZellijPlugin for Palette {
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
                 self.permitted = true;
                 let id = get_plugin_ids().plugin_id;
-                if let Some(coords) = FloatingPaneCoordinates::new(
-                    Some("25%".into()),
-                    Some("12%".into()),
-                    Some("50%".into()),
-                    Some("50%".into()),
-                    None,
-                    None,
-                ) {
-                    change_floating_panes_coordinates(vec![(PaneId::Plugin(id), coords)]);
-                }
+                self.place();
                 rename_plugin_pane(id, "Command Palette");
                 if let Ok(snapshot) = get_session_list() {
                     self.merge_sessions(snapshot.live_sessions);
@@ -146,10 +139,12 @@ impl ZellijPlugin for Palette {
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
+                self.place();
                 true
             }
             Event::PaneUpdate(panes) => {
                 self.panes = panes;
+                self.place();
                 false
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
@@ -348,6 +343,36 @@ impl Palette {
         let panes = self.panes.panes.get(&tab.position)?;
         let terminals = || panes.iter().filter(|p| !p.is_plugin && !p.is_floating);
         terminals().find(|p| p.is_focused).or_else(|| terminals().next()).map(|p| p.id)
+    }
+
+    /// Centres the palette horizontally over the whole window, in absolute cells.
+    fn place(&mut self) {
+        if !self.permitted {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.active) else { return };
+        let (cols, rows) = (tab.display_area_columns, tab.display_area_rows);
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let width = cols / 2;
+        let height = rows / 2;
+        let rect = ((cols - width) / 2, rows * 12 / 100, width, height);
+        if self.placed == Some(rect) {
+            return;
+        }
+        self.placed = Some(rect);
+        let (x, y, w, h) = rect;
+        if let Some(coords) = FloatingPaneCoordinates::new(
+            Some(x.to_string()),
+            Some(y.to_string()),
+            Some(w.to_string()),
+            Some(h.to_string()),
+            None,
+            None,
+        ) {
+            change_floating_panes_coordinates(vec![(PaneId::Plugin(get_plugin_ids().plugin_id), coords)]);
+        }
     }
 
     fn focused_cwd(&self) -> Option<String> {

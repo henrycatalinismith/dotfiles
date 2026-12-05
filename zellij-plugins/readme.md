@@ -50,15 +50,16 @@ These are deliberate. Don't simplify them away.
   with one instance per tab reacting, each would act in turn as the previous
   one switched tabs.
 - **palette**: floating, launched by ⇧⌘P.
-- **dashboard**: a full-tab list of recent sessions (↑↓ / j k, Enter to open,
+- **dashboard**: a full-tab list of the sessions defined in
+  `~/.config/rex/sessions/*.lua` (↑↓ / j k, Enter to open,
   Esc for a fresh tab). It's the only tab of `layouts/dashboard.kdl`, which is
   Zellij's `default_layout`, so it's what you see at startup. It also replaces
   the last tab of the last session when you close it, and opens as a new tab
   from the palette's "Dashboard". Opening a session from a dashboard that's
-  alone in its session deletes that throwaway session. The list comes from
-  `~/.local/state/zellij/recent-sessions`, which the navigator appends to once
-  per session visit (name and focused pane's cwd). Sessions that aren't
-  running anymore are recreated with `rex.kdl` in their last cwd.
+  alone in its session deletes that throwaway session. Each definition's
+  `label`, `cwd` and `tabs` (`command = { … }`) are scraped with awk, so keep
+  them one per line. Sessions that aren't running are created with `rex.kdl`
+  in that cwd, with one tab per defined command.
 
 The plugin address and `mode "navigator"` must match exactly in three places
 or messages silently go nowhere: `load_plugins` and the keybinds in

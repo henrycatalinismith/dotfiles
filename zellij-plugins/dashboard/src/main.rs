@@ -3,27 +3,38 @@ use std::path::PathBuf;
 use zellij_tile::prelude::*;
 
 const RESET: &str = "\u{1b}[0m";
-/// Most recent visits that the dashboard lists.
-const MAX_RECENT: usize = 20;
-/// Prints the current time, then the visit log the sidebar's navigator writes.
-const RECENT_SCRIPT: &str = r#"date +%s; cat "$HOME/.local/state/zellij/recent-sessions" 2>/dev/null"#;
+/// Prints each rex session definition as an `S\tlabel\tcwd` line followed by a
+/// `T\tcmd\targ…` line per tab.
+const SESSIONS_SCRIPT: &str = r#"for f in "$HOME"/.config/rex/sessions/*.lua; do
+  [ -f "$f" ] || continue
+  awk -v home="$HOME" '
+    /label *=/ { match($0, /"[^"]*"/); l = substr($0, RSTART + 1, RLENGTH - 2) }
+    /cwd *=/ { match($0, /"[^"]*"/); c = substr($0, RSTART + 1, RLENGTH - 2); sub(/^~/, home, c) }
+    /command *=/ {
+      s = $0; sub(/.*command *= *\{/, "", s); sub(/\}.*/, "", s); t = ""
+      while (match(s, /"[^"]*"/)) { t = t "\t" substr(s, RSTART + 1, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) }
+      tabs[n++] = t
+    }
+    END { if (l == "") { l = FILENAME; sub(/.*\//, "", l); sub(/\.lua$/, "", l) } if (c == "") c = home
+          printf "S\t%s\t%s\n", l, c; for (i = 0; i < n; i++) printf "T%s\n", tabs[i] }' "$f"
+done"#;
 /// Gives the client time to switch away before the dashboard's own session goes.
 const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
 // Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
 const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
 
-struct Recent {
+struct Defined {
     name: String,
     cwd: String,
-    visited: u64,
+    /// Each tab's command and args; empty means a plain shell tab.
+    tabs: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
 struct Dashboard {
     permitted: bool,
     loaded: bool,
-    now: u64,
-    recent: Vec<Recent>,
+    sessions: Vec<Defined>,
     live: Vec<SessionInfo>,
     tabs: Vec<TabInfo>,
     selected: usize,
@@ -59,12 +70,12 @@ impl ZellijPlugin for Dashboard {
                     self.live = snapshot.live_sessions;
                 }
                 let mut ctx = BTreeMap::new();
-                ctx.insert("recent".to_string(), String::new());
-                run_command(&["sh", "-c", RECENT_SCRIPT], ctx);
+                ctx.insert("sessions".to_string(), String::new());
+                run_command(&["sh", "-c", SESSIONS_SCRIPT], ctx);
                 true
             }
-            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("recent") => {
-                self.parse_recent(&String::from_utf8_lossy(&stdout));
+            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("sessions") => {
+                self.parse_sessions(&String::from_utf8_lossy(&stdout));
                 self.loaded = true;
                 true
             }
@@ -111,13 +122,13 @@ impl ZellijPlugin for Dashboard {
         let inner = width.saturating_sub(2);
 
         let mut out = vec![String::new(); top];
-        let title = "Recent sessions";
+        let title = "Sessions";
         out.push(format!(
             "{left}{border}╭ \u{1b}[1;38;5;250m{title}{RESET}{border} {}╮{RESET}",
             "─".repeat(width.saturating_sub(4 + title.chars().count()))
         ));
         if items.is_empty() {
-            let msg = if self.loaded { "No recent sessions" } else { "" };
+            let msg = if self.loaded { "No sessions in ~/.config/rex/sessions" } else { "" };
             let pad = inner.saturating_sub(2 + msg.chars().count());
             out.push(format!(
                 "{left}{border}│{RESET}  \u{1b}[38;5;243m{msg}{RESET}{}{border}│{RESET}",
@@ -138,38 +149,37 @@ impl ZellijPlugin for Dashboard {
 }
 
 impl Dashboard {
-    fn parse_recent(&mut self, out: &str) {
-        let mut lines = out.lines();
-        self.now = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
-        let mut recent: Vec<Recent> = Vec::new();
-        for line in lines {
-            let mut fields = line.splitn(3, '\t');
-            let (Some(t), Some(name), Some(cwd)) = (fields.next(), fields.next(), fields.next()) else {
-                continue;
-            };
-            let Ok(visited) = t.parse() else { continue };
-            recent.retain(|r| r.name != name);
-            recent.push(Recent { name: name.into(), cwd: cwd.into(), visited });
+    fn parse_sessions(&mut self, out: &str) {
+        let mut sessions: Vec<Defined> = Vec::new();
+        for line in out.lines() {
+            let mut fields = line.split('\t');
+            match fields.next() {
+                Some("S") => {
+                    let (Some(name), Some(cwd)) = (fields.next(), fields.next()) else { continue };
+                    sessions.push(Defined { name: name.into(), cwd: cwd.into(), tabs: Vec::new() });
+                }
+                Some("T") => {
+                    if let Some(s) = sessions.last_mut() {
+                        s.tabs.push(fields.filter(|f| !f.is_empty()).map(String::from).collect());
+                    }
+                }
+                _ => {}
+            }
         }
-        recent.sort_by(|a, b| b.visited.cmp(&a.visited));
-        self.recent = recent;
+        self.sessions = sessions;
     }
 
     fn current(&self) -> Option<&str> {
         self.live.iter().find(|s| s.is_current_session).map(|s| s.name.as_str())
     }
 
-    /// Recent sessions, newest first, leaving out the one the dashboard is in.
-    fn items(&self) -> Vec<&Recent> {
+    /// Defined sessions, leaving out the one the dashboard is in.
+    fn items(&self) -> Vec<&Defined> {
         let current = self.current();
-        self.recent
-            .iter()
-            .filter(|r| Some(r.name.as_str()) != current)
-            .take(MAX_RECENT)
-            .collect()
+        self.sessions.iter().filter(|r| Some(r.name.as_str()) != current).collect()
     }
 
-    fn render_row(&self, r: &Recent, selected: bool, width: usize) -> String {
+    fn render_row(&self, r: &Defined, selected: bool, width: usize) -> String {
         let (bg, fg, dim) = if selected {
             // Matches the sidebar and lazygit's darkstar selectedLineBgColor.
             ("\u{1b}[48;2;0;43;54m", "\u{1b}[1;38;5;255m", "\u{1b}[22;38;5;247m")
@@ -178,7 +188,10 @@ impl Dashboard {
         };
         let live = self.live.iter().any(|s| s.name == r.name);
         let marker = if live { "\u{1b}[38;5;114m●" } else { " " };
-        let right = ago(self.now.saturating_sub(r.visited));
+        let right = match r.tabs.len() {
+            0 | 1 => String::new(),
+            n => format!("{n} tabs"),
+        };
         let avail = width.saturating_sub(right.chars().count() + 6);
         let name = truncate(&r.name, avail);
         let cwd_room = avail.saturating_sub(name.chars().count() + 2);
@@ -211,14 +224,15 @@ impl Dashboard {
     }
 
     fn open_selected(&mut self) {
-        let Some(r) = self.items().get(self.selected).map(|r| (r.name.clone(), r.cwd.clone())) else {
+        let Some(r) = self.items().get(self.selected).map(|r| (r.name.clone(), r.cwd.clone(), r.tabs.clone())) else {
             return;
         };
-        let (name, cwd) = r;
+        let (name, cwd, tabs) = r;
         if self.live.iter().any(|s| s.name == name) {
             switch_session(Some(&name));
         } else {
-            let layout = NEW_SESSION_LAYOUT.replacen("layout {", &format!("layout {{\n    cwd {}", kdl_string(&cwd)), 1);
+            let layout = session_layout(&tabs);
+            let layout = layout.replacen("layout {", &format!("layout {{\n    cwd {}", kdl_string(&cwd)), 1);
             switch_session_with_layout(Some(&name), LayoutInfo::Stringified(layout), Some(PathBuf::from(&cwd)));
         }
         match (self.alone(), self.current().map(str::to_string)) {
@@ -239,13 +253,31 @@ impl Dashboard {
     }
 }
 
-fn ago(secs: u64) -> String {
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86399 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86400),
+/// `rex.kdl` with its single shell tab swapped for one tab per defined command.
+fn session_layout(tabs: &[Vec<String>]) -> String {
+    let default_tab = "    tab {\n        pane\n    }\n";
+    if tabs.is_empty() || !NEW_SESSION_LAYOUT.contains(default_tab) {
+        return NEW_SESSION_LAYOUT.to_string();
     }
+    let mut out = String::new();
+    for (i, cmd) in tabs.iter().enumerate() {
+        let focus = if i == 0 { " focus=true" } else { "" };
+        match cmd.split_first() {
+            Some((program, args)) => {
+                let name = program.rsplit('/').next().unwrap_or(program);
+                out += &format!("    tab name={}{focus} {{\n        pane command={}", kdl_string(name), kdl_string(program));
+                if args.is_empty() {
+                    out += "\n";
+                } else {
+                    let args: Vec<String> = args.iter().map(|a| kdl_string(a)).collect();
+                    out += &format!(" {{\n            args {}\n        }}\n", args.join(" "));
+                }
+                out += "    }\n";
+            }
+            None => out += &format!("    tab{focus} {{\n        pane\n    }}\n"),
+        }
+    }
+    NEW_SESSION_LAYOUT.replacen(default_tab, &out, 1)
 }
 
 fn fg_escape(colour: PaletteColor) -> String {

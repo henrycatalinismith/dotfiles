@@ -53,9 +53,11 @@ struct Sidebar {
     /// Session whose visit the navigator has logged for the dashboard.
     recorded: Option<String>,
 }
-/// Gives the client time to switch away before the session goes. Zellij.app's
-/// environment may not have Homebrew on PATH.
-const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
+/// Gives the client time to switch away before the session goes, then tells the
+/// sidebars in the session it switched to. Zellij.app's environment may not have
+/// Homebrew on PATH.
+const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.2; zellij delete-session --force "$1"
+zellij -s "$2" pipe --name sessions-changed -- x </dev/null"#;
 /// Appends a visit to the log the dashboard reads, keeping it short.
 const RECORD_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/recent-sessions"; mkdir -p "$d"
 printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$f"
@@ -183,7 +185,10 @@ impl ZellijPlugin for Sidebar {
         // Zellij.app reloads every plugin on each session switch, and the (cached) permission
         // grant lands tens of ms after the first renders. Session data arrives sooner, so draw
         // as soon as there's something to show.
-        if self.navigator || (!self.permitted && self.rows.is_empty()) {
+        // Sidebars in background tabs only get their ModeUpdate once their tab is first
+        // focused. Until then the frame colours are unset and every session's box would be
+        // drawn in the default foreground, which looks like the selected frame.
+        if self.navigator || self.frame_selected.is_empty() || (!self.permitted && self.rows.is_empty()) {
             return;
         }
         self.ensure_cursor_visible(rows);
@@ -206,7 +211,15 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn pipe(&mut self, msg: PipeMessage) -> bool {
-        eprintln!("DBG pipe name={} navigator={} focused={:?} rows={:?}", msg.name, self.navigator, get_focused_pane_info(), self.rows.iter().map(|r| (r.session.clone(), r.tab_position, r.is_current_session)).collect::<Vec<_>>());
+        // Sent by KILL_SCRIPT once the closed session is gone, so it doesn't linger here
+        // until the next poll.
+        if msg.name == "sessions-changed" {
+            if let PipeSource::Cli(id) = &msg.source {
+                unblock_cli_pipe_input(id);
+            }
+            self.refresh_sessions();
+            return !self.navigator;
+        }
         // Only the single navigator instance acts. With one instance per tab, each would
         // react in turn as the previous one switched tabs, skipping ahead.
         if !self.navigator {
@@ -309,7 +322,7 @@ impl Sidebar {
                 switch_session(Some(next));
                 // Timers stop once no client is watching this session, so kill it from the host.
                 // delete-session also clears it from the resurrectable list.
-                run_command(&["sh", "-c", KILL_SCRIPT, "sh", &current], BTreeMap::new());
+                run_command(&["sh", "-c", KILL_SCRIPT, "sh", &current, next], BTreeMap::new());
             }
             None => {
                 new_tabs_with_layout(DASHBOARD_TAB);
