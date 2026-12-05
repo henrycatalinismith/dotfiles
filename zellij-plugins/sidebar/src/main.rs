@@ -386,7 +386,8 @@ impl Sidebar {
                 s.is_current_session = &s.name == current;
             }
         }
-        sessions.sort_by_key(|s| s.creation_time);
+        // creation_time is the session's age, so largest first puts the oldest at the top.
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.creation_time));
 
         // Prefer the fresher TabUpdate/PaneUpdate data for the session we are in.
         for s in sessions.iter_mut().filter(|s| s.is_current_session) {

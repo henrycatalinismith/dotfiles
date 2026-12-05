@@ -18,7 +18,7 @@ These are deliberate. Don't simplify them away.
   `lazygit`), with an icon chip, not by tab name. A tab name you set yourself
   shows as the detail text.
 - **Every session and tab is in the sidebar** at once. Sessions sorted by
-  creation time. Clicking, Enter, or Ctrl+Tab / Ctrl+Shift+Tab move through
+  creation time, oldest at the top. Clicking, Enter, or Ctrl+Tab / Ctrl+Shift+Tab move through
   them in sidebar order, crossing into the next session after its last tab.
 - **Status badges** at the right edge of each row come from Zellij's
   attention tracking: spinner = working, ✓ done, ✗ failed, ● needs you,
@@ -33,8 +33,9 @@ These are deliberate. Don't simplify them away.
   not just killed, so they don't stay in the list as EXITED.
 - **No flashing when switching sessions.** The sidebar draws as soon as it has
   data and never shows a placeholder message.
-- **The palette (⇧⌘P)** has Rex-style commands, plus "Start Session: …" entries
-  read from the *same* `~/.config/rex/sessions/*.lua` files Rex uses, so both
+- **The palette (⇧⌘P)** has Rex-style commands. "New Session" lists "Blank new
+  session" plus the sessions defined in the *same*
+  `~/.config/rex/sessions/*.lua` files Rex uses, so both
   apps share one list. "New Worktree…" runs `~/.local/bin/worktree`, which
   opens an opencode + lazygit tab in Zellij when run inside it.
 
@@ -54,8 +55,7 @@ These are deliberate. Don't simplify them away.
   `~/.config/rex/sessions/*.lua` (↑↓ / j k, Enter to open,
   Esc for a fresh tab). It's the only tab of `layouts/dashboard.kdl`, which is
   Zellij's `default_layout`, so it's what you see at startup. It also replaces
-  the last tab of the last session when you close it, and opens as a new tab
-  from the palette's "Dashboard". Opening a session from a dashboard that's
+  the last tab of the last session when you close it. Opening a session from a dashboard that's
   alone in its session deletes that throwaway session. Each definition's
   `label`, `cwd` and `tabs` (`command = { … }`) are scraped with awk, so keep
   them one per line. Sessions that aren't running are created with `rex.kdl`
@@ -85,7 +85,7 @@ or messages silently go nowhere: `load_plugins` and the keybinds in
   pushes the current session's changes.
 - **The opencode fallback** for the working spinner reads opencode's SQLite
   database and matches panes titled `OC | <session title>`.
-- **The palette's "New Session"** layout is baked in at build time from
+- **The palette's "Blank new session"** layout is baked in at build time from
   `rex.kdl`. Rebuild after editing it.
 
 ## Testing and debugging

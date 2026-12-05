@@ -9,13 +9,6 @@ const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/re
 const WORKTREE_SCRIPT: &str = r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; exec worktree "$1" --repo "$2" 2>&1"#;
 // Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
 const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
-const DASHBOARD_TAB: &str = r#"layout {
-    tab name="Dashboard" {
-        pane borderless=true {
-            plugin location="file:~/.config/zellij/plugins/rex-dashboard.wasm"
-        }
-    }
-}"#;
 
 #[derive(Clone, PartialEq)]
 enum Action {
@@ -23,6 +16,7 @@ enum Action {
     RenameSession,
     RenameTab,
     NewSession,
+    BlankSession,
     NewTab,
     GoToDirectory,
     CloseTab,
@@ -35,7 +29,6 @@ enum Action {
     OpenDirInTab(String),
     StartSession(usize),
     NewWorktree,
-    Dashboard,
 }
 
 /// A Rex session spec from ~/.config/rex/sessions/*.lua, so both apps share one list.
@@ -65,6 +58,7 @@ impl Item {
 enum Page {
     Root,
     Sessions,
+    NewSession,
     Directories,
 }
 
@@ -185,6 +179,7 @@ impl ZellijPlugin for Palette {
             (Some(Prompt::RenameTab), _) => "New tab name",
             (Some(Prompt::NewWorktree), _) => "Branch name for the new worktree",
             (_, Some(Page::Sessions)) => "Switch to session…",
+            (_, Some(Page::NewSession)) => "Start session…",
             (_, Some(Page::Directories)) => "Open directory in new tab…",
             _ => "Search commands, sessions, and tabs…",
         };
@@ -253,7 +248,6 @@ impl Palette {
         let mut items = match page {
             Page::Root => {
                 let mut items = vec![
-                    Item::new("Dashboard", "", false, Action::Dashboard),
                     Item::new("Change Session…", "", true, Action::ChangeSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
                     Item::new("Rename Tab", "", true, Action::RenameTab),
@@ -267,7 +261,6 @@ impl Palette {
                     Item::new("Detach", "", false, Action::Detach),
                     Item::new("New Worktree…", "git", true, Action::NewWorktree),
                 ];
-                items.extend(self.spec_items());
                 if !self.query.is_empty() {
                     items.extend(self.session_items());
                     items.extend(self.tab_items());
@@ -275,6 +268,11 @@ impl Palette {
                 items
             }
             Page::Sessions => self.session_items(),
+            Page::NewSession => {
+                let mut items = vec![Item::new("Blank new session", "", false, Action::BlankSession)];
+                items.extend(self.spec_items());
+                items
+            }
             Page::Directories => self
                 .dirs
                 .iter()
@@ -327,7 +325,7 @@ impl Palette {
             .map(|(i, spec)| {
                 let running = self.sessions.iter().any(|s| s.name == spec.label);
                 Item {
-                    title: format!("Start Session: {}", spec.label),
+                    title: spec.label.clone(),
                     detail: if running { "running".into() } else { tildify(&spec.cwd) },
                     hint: "session".into(),
                     submenu: false,
@@ -522,7 +520,8 @@ impl Palette {
             Action::GoToDirectory => return self.open_page(Page::Directories),
             Action::RenameSession => return self.open_prompt(Prompt::RenameSession),
             Action::RenameTab => return self.open_prompt(Prompt::RenameTab),
-            Action::NewSession => switch_session_with_layout(
+            Action::NewSession => return self.open_page(Page::NewSession),
+            Action::BlankSession => switch_session_with_layout(
                 None,
                 LayoutInfo::Stringified(NEW_SESSION_LAYOUT.to_string()),
                 None,
@@ -535,9 +534,6 @@ impl Palette {
             }
             Action::NewTab => {
                 new_tab::<&str>(None, None);
-            }
-            Action::Dashboard => {
-                new_tabs_with_layout(DASHBOARD_TAB);
             }
             Action::CloseTab => {
                 // The sidebar's navigator keeps the last tab from closing the window.
