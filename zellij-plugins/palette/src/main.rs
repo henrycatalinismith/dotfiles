@@ -198,10 +198,10 @@ impl Palette {
         let mut items = match page {
             Page::Root => {
                 let mut items = vec![
+                    Item::new("New Session", "", true, Action::NewSession),
                     Item::new("Switch Session…", "", true, Action::ChangeSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
                     Item::new("Rename Tab", "", true, Action::RenameTab),
-                    Item::new("New Session", "", true, Action::NewSession),
                     Item::new("New Tab", "", false, Action::NewTab),
                     Item::new("Close Tab", "", false, Action::CloseTab),
                     Item::new("Close Session", "", false, Action::CloseSession),
