@@ -39,8 +39,7 @@ These are deliberate. Don't simplify them away.
 - **The palette (⇧⌘P)** has Rex-style commands. "New Session" lists "Blank new
   session" plus the sessions defined in the *same*
   `~/.config/rex/sessions/*.lua` files Rex uses, so both
-  apps share one list. "New Worktree…" runs `~/.local/bin/worktree`, which
-  opens an opencode + lazygit tab in Zellij when run inside it.
+  apps share one list.
 
 ## How it fits together
 

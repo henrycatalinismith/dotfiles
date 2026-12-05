@@ -3,10 +3,8 @@ use std::path::PathBuf;
 use zellij_tile::prelude::*;
 
 const RESET: &str = "\u{1b}[0m";
-const DEFAULT_DIRS: &str = "~/*/ ~/sverigesradio/*/ ~/sverigesradio/*/*/ ~/.config/*/";
 /// Prints $HOME, then each session spec preceded by an ASCII record separator line.
 const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/rex/sessions/*.lua; do [ -f "$f" ] && printf '\036\n' && cat "$f"; done"#;
-const WORKTREE_SCRIPT: &str = r#"PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; exec worktree "$1" --repo "$2" 2>&1"#;
 // Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
 const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
 
@@ -18,17 +16,11 @@ enum Action {
     NewSession,
     BlankSession,
     NewTab,
-    GoToDirectory,
     CloseTab,
     CloseSession,
-    ToggleFullscreen,
-    ToggleFloating,
-    Detach,
     SwitchSession(String),
     SwitchTab(String, usize, bool),
-    OpenDirInTab(String),
     StartSession(usize),
-    NewWorktree,
 }
 
 /// A Rex session spec from ~/.config/rex/sessions/*.lua, so both apps share one list.
@@ -59,14 +51,12 @@ enum Page {
     Root,
     Sessions,
     NewSession,
-    Directories,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Prompt {
     RenameSession,
     RenameTab,
-    NewWorktree,
 }
 
 #[derive(Default)]
@@ -77,13 +67,9 @@ struct Palette {
     selected: usize,
     sessions: Vec<SessionInfo>,
     tabs: Vec<TabInfo>,
-    dirs: Vec<String>,
-    dir_globs: String,
     permitted: bool,
     specs: Vec<SessionSpec>,
     panes: PaneManifest,
-    /// Shown under the prompt while a background command runs or after it fails.
-    status: Option<String>,
     /// Last (x, y, width, height) sent to Zellij, so layout updates don't loop.
     placed: Option<(usize, usize, usize, usize)>,
 }
@@ -91,12 +77,8 @@ struct Palette {
 register_plugin!(Palette);
 
 impl ZellijPlugin for Palette {
-    fn load(&mut self, configuration: BTreeMap<String, String>) {
+    fn load(&mut self, _configuration: BTreeMap<String, String>) {
         self.page = Some(Page::Root);
-        self.dir_globs = configuration
-            .get("dirs")
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_DIRS.to_string());
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
@@ -145,26 +127,6 @@ impl ZellijPlugin for Palette {
                 self.specs = parse_specs(&String::from_utf8_lossy(&stdout));
                 true
             }
-            Event::RunCommandResult(code, stdout, stderr, ctx) if ctx.contains_key("worktree") => {
-                if code == Some(0) {
-                    close_self();
-                    return false;
-                }
-                let err = String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr })
-                    .trim()
-                    .to_string();
-                self.status = Some(format!("\u{1b}[38;5;203m{}", err.lines().last().unwrap_or("worktree failed")));
-                true
-            }
-            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("dirs") => {
-                self.dirs = String::from_utf8_lossy(&stdout)
-                    .lines()
-                    .map(|l| l.trim_end_matches('/').to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                self.dirs.dedup();
-                true
-            }
             Event::Key(key) => self.handle_key(key),
             _ => false,
         }
@@ -177,10 +139,8 @@ impl ZellijPlugin for Palette {
         let placeholder = match (self.prompt, self.page) {
             (Some(Prompt::RenameSession), _) => "New session name",
             (Some(Prompt::RenameTab), _) => "New tab name",
-            (Some(Prompt::NewWorktree), _) => "Branch name for the new worktree",
             (_, Some(Page::Sessions)) => "Switch to session…",
             (_, Some(Page::NewSession)) => "Start session…",
-            (_, Some(Page::Directories)) => "Open directory in new tab…",
             _ => "Search commands, sessions, and tabs…",
         };
         let icon = if self.prompt.is_some() { "\u{f040}" } else { "\u{f002}" };
@@ -194,18 +154,8 @@ impl ZellijPlugin for Palette {
             format!("\u{1b}[38;5;238m{}{RESET}", "─".repeat(cols)),
         ];
 
-        if let Some(prompt) = self.prompt {
-            let hint = match prompt {
-                Prompt::NewWorktree => match self.focused_cwd() {
-                    Some(cwd) => format!("Branches from {} · opens opencode + lazygit", tildify(&cwd)),
-                    None => "Can't tell which folder the focused pane is in".to_string(),
-                },
-                _ => "Enter to rename · Esc to go back".to_string(),
-            };
-            out.push(format!(" \u{1b}[38;5;243m{hint}{RESET}"));
-            if let Some(status) = &self.status {
-                out.push(format!(" \u{1b}[38;5;243m{status}{RESET}"));
-            }
+        if self.prompt.is_some() {
+            out.push(format!(" \u{1b}[38;5;243mEnter to rename · Esc to go back{RESET}"));
             print!("{}", out.join("\n"));
             return;
         }
@@ -253,7 +203,6 @@ impl Palette {
                     Item::new("Rename Tab", "", true, Action::RenameTab),
                     Item::new("New Session", "", true, Action::NewSession),
                     Item::new("New Tab", "", false, Action::NewTab),
-                    Item::new("Go to Directory…", "", true, Action::GoToDirectory),
                     Item::new("Close Tab", "", false, Action::CloseTab),
                     Item::new("Close Session", "", false, Action::CloseSession),
                 ];
@@ -269,17 +218,6 @@ impl Palette {
                 items.extend(self.spec_items());
                 items
             }
-            Page::Directories => self
-                .dirs
-                .iter()
-                .map(|d| Item {
-                    title: d.rsplit('/').next().unwrap_or(d).to_string(),
-                    detail: tildify(d),
-                    hint: String::new(),
-                    submenu: false,
-                    action: Action::OpenDirInTab(d.clone()),
-                })
-                .collect(),
         };
 
         if !self.query.is_empty() {
@@ -331,14 +269,6 @@ impl Palette {
             .collect()
     }
 
-    /// The terminal pane the palette was opened over.
-    fn focused_terminal(&self) -> Option<u32> {
-        let tab = self.tabs.iter().find(|t| t.active)?;
-        let panes = self.panes.panes.get(&tab.position)?;
-        let terminals = || panes.iter().filter(|p| !p.is_plugin && !p.is_floating);
-        terminals().find(|p| p.is_focused).or_else(|| terminals().next()).map(|p| p.id)
-    }
-
     /// Centres the palette horizontally over the whole window, in absolute cells.
     fn place(&mut self) {
         if !self.permitted {
@@ -367,11 +297,6 @@ impl Palette {
         ) {
             change_floating_panes_coordinates(vec![(PaneId::Plugin(get_plugin_ids().plugin_id), coords)]);
         }
-    }
-
-    fn focused_cwd(&self) -> Option<String> {
-        let id = self.focused_terminal()?;
-        get_pane_cwd(PaneId::Terminal(id)).ok().map(|p| p.display().to_string())
     }
 
     fn start_session(&self, spec: &SessionSpec) {
@@ -427,12 +352,6 @@ impl Palette {
         self.page = Some(page);
         self.query.clear();
         self.selected = 0;
-        if page == Page::Directories && self.dirs.is_empty() {
-            let mut ctx = BTreeMap::new();
-            ctx.insert("dirs".to_string(), String::new());
-            let script = format!("ls -d {} 2>/dev/null", self.dir_globs);
-            run_command(&["sh", "-c", &script], ctx);
-        }
     }
 
     fn open_prompt(&mut self, prompt: Prompt) {
@@ -444,16 +363,13 @@ impl Palette {
                 .find(|t| t.active)
                 .map(|t| t.name.clone())
                 .unwrap_or_default(),
-            Prompt::NewWorktree => String::new(),
         };
-        self.status = None;
         self.prompt = Some(prompt);
     }
 
     fn back(&mut self) {
         if self.prompt.is_some() {
             self.prompt = None;
-            self.status = None;
             self.query.clear();
         } else if self.page != Some(Page::Root) {
             self.open_page(Page::Root);
@@ -473,24 +389,6 @@ impl Palette {
                 if let Some(tab) = self.tabs.iter().find(|t| t.active) {
                     rename_tab_with_id(tab.tab_id as u64, &value);
                 }
-            }
-            Prompt::NewWorktree => {
-                let Some(cwd) = self.focused_cwd() else { return };
-                let mut env = BTreeMap::new();
-                if let Some(s) = self.current_session() {
-                    env.insert("ZELLIJ_SESSION_NAME".to_string(), s.name.clone());
-                }
-                let mut ctx = BTreeMap::new();
-                ctx.insert("worktree".to_string(), String::new());
-                run_command_with_env_variables_and_cwd(
-                    &["sh", "-c", WORKTREE_SCRIPT, "sh", &value, &cwd],
-                    env,
-                    PathBuf::from(&cwd),
-                    ctx,
-                );
-                self.status = Some("Creating worktree…".into());
-                // Stay open to report failures; success closes the palette.
-                return;
             }
         }
         close_self();
@@ -512,7 +410,6 @@ impl Palette {
                 }
                 return;
             }
-            Action::GoToDirectory => return self.open_page(Page::Directories),
             Action::RenameSession => return self.open_prompt(Prompt::RenameSession),
             Action::RenameTab => return self.open_prompt(Prompt::RenameTab),
             Action::NewSession => return self.open_page(Page::NewSession),
@@ -521,7 +418,6 @@ impl Palette {
                 LayoutInfo::Stringified(NEW_SESSION_LAYOUT.to_string()),
                 None,
             ),
-            Action::NewWorktree => return self.open_prompt(Prompt::NewWorktree),
             Action::StartSession(i) => {
                 if let Some(spec) = self.specs.get(i) {
                     self.start_session(spec);
@@ -540,13 +436,6 @@ impl Palette {
                         .with_plugin_config(config),
                 );
             }
-            Action::ToggleFullscreen => {
-                close_self();
-                toggle_focus_fullscreen();
-                return;
-            }
-            Action::ToggleFloating => toggle_floating_panes(None),
-            Action::Detach => detach(),
             Action::SwitchSession(name) => {
                 if self.current_session().map(|s| s.name != name).unwrap_or(true) {
                     switch_session(Some(&name));
@@ -558,10 +447,6 @@ impl Palette {
                 } else {
                     switch_session_with_focus(&session, Some(position), None);
                 }
-            }
-            Action::OpenDirInTab(dir) => {
-                let name = dir.rsplit('/').next().unwrap_or(&dir).to_string();
-                new_tab(Some(name.as_str()), Some(dir.as_str()));
             }
         }
         close_self();
