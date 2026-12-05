@@ -74,6 +74,8 @@ struct Palette {
     placed: Option<(usize, usize, usize, usize)>,
     /// Index of the first item drawn on the last render, for mapping clicks to items.
     list_start: usize,
+    /// Cmd+A selected the whole query; the next edit replaces it.
+    all_selected: bool,
 }
 
 register_plugin!(Palette);
@@ -150,6 +152,8 @@ impl ZellijPlugin for Palette {
         let icon = if self.prompt.is_some() { "\u{f040}" } else { "\u{f002}" };
         let input = if self.query.is_empty() {
             format!("\u{1b}[7m \u{1b}[27m\u{1b}[38;5;243m{placeholder}")
+        } else if self.all_selected {
+            format!("\u{1b}[38;5;255;48;2;0;43;54m{}\u{1b}[49m", self.query)
         } else {
             format!("\u{1b}[38;5;255m{}\u{1b}[7m \u{1b}[27m", self.query)
         };
@@ -207,8 +211,8 @@ impl Palette {
                     Item::new("Switch Session…", "", true, Action::ChangeSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
                     Item::new("Rename Tab", "", true, Action::RenameTab),
-                    Item::new("New Tab", "", false, Action::NewTab),
-                    Item::new("Close Tab", "", false, Action::CloseTab),
+                    Item::new("New Tab", "⌘T", false, Action::NewTab),
+                    Item::new("Close Tab", "⌘W", false, Action::CloseTab),
                     Item::new("Close Session", "", false, Action::CloseSession),
                 ];
                 if !self.query.is_empty() {
@@ -437,6 +441,26 @@ impl Palette {
 
     fn handle_key(&mut self, key: KeyWithModifier) -> bool {
         let ctrl = key.has_modifiers(&[KeyModifier::Ctrl]);
+        if key.has_modifiers(&[KeyModifier::Super]) {
+            if key.bare_key == BareKey::Char('a') && !self.query.is_empty() {
+                self.all_selected = true;
+                return true;
+            }
+            return false;
+        }
+        if std::mem::take(&mut self.all_selected) {
+            match key.bare_key {
+                BareKey::Backspace | BareKey::Delete => {
+                    self.query.clear();
+                    self.selected = 0;
+                    return true;
+                }
+                BareKey::Char(_) if !ctrl && !key.has_modifiers(&[KeyModifier::Alt]) => {
+                    self.query.clear();
+                }
+                _ => {}
+            }
+        }
         match key.bare_key {
             BareKey::Esc => self.back(),
             BareKey::Char('c') if ctrl => close_self(),
