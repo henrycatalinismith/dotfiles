@@ -156,12 +156,9 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
-        if self.navigator {
-            return;
-        }
-        if !self.permitted {
-            println!("\n  Grant permissions to");
-            println!("  use the sidebar.");
+        // Stay blank until permissions are confirmed. Fresh instances in a newly visited
+        // session get the (cached) grant a frame or two after their first render.
+        if self.navigator || !self.permitted {
             return;
         }
         self.ensure_cursor_visible(rows);

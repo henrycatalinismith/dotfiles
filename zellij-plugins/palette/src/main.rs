@@ -178,7 +178,6 @@ impl ZellijPlugin for Palette {
 
     fn render(&mut self, rows: usize, cols: usize) {
         if !self.permitted {
-            println!("\n  Grant permissions to use the command palette.");
             return;
         }
         let placeholder = match (self.prompt, self.page) {
