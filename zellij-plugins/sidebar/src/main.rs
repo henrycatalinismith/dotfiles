@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use zellij_tile::prelude::*;
+use zellij_tile::prelude::actions::Action;
 
 const RESET: &str = "\u{1b}[0m";
 
@@ -78,6 +79,11 @@ struct Sidebar {
     /// Pane height, whose last line holds the command palette button.
     height: usize,
     palette_hovered: bool,
+    floating_hovered: bool,
+    lock_hovered: bool,
+    locked: bool,
+    /// While in a mode other than Normal or Locked, its name and hotkeys replace the list.
+    hotkeys: Option<(InputMode, Vec<(String, String)>)>,
 }
 /// Closes a tab in another session. Zellij.app's environment may not have Homebrew on PATH.
 const CLOSE_TAB_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action close-tab-by-id "$2""#;
@@ -88,6 +94,8 @@ const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.2; zellij d
 zellij -s "$2" pipe --name sessions-changed -- x </dev/null"#;
 /// Same as the Super Shift p bind. Zellij.app's environment may not have Homebrew on PATH.
 const OPEN_PALETTE_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action launch-or-focus-plugin --floating --move-to-focused-tab file:~/.config/zellij/plugins/palette.wasm"#;
+/// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
+const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
 /// Appends a visit to the log the dashboard reads, keeping it short.
 const RECORD_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/recent-sessions"; mkdir -p "$d"
 printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$f"
@@ -188,12 +196,18 @@ impl ZellijPlugin for Sidebar {
                 let restyled = selected != self.frame_selected || unselected != self.frame_unselected;
                 self.frame_selected = selected;
                 self.frame_unselected = unselected;
+                let hotkeys = mode_hotkeys(&mode);
+                let rehinted = hotkeys != self.hotkeys;
+                self.hotkeys = hotkeys;
+                let locked = mode.mode == InputMode::Locked;
+                let relocked = locked != self.locked;
+                self.locked = locked;
                 if mode.session_name != self.session_name {
                     self.session_name = mode.session_name;
                     self.rebuild();
                     return true;
                 }
-                restyled
+                restyled || rehinted || relocked
             }
             Event::SessionUpdate(sessions, _resurrectable) => {
                 // Zellij 0.46 only pushes the current session here unprompted;
@@ -238,6 +252,10 @@ impl ZellijPlugin for Sidebar {
             return;
         }
         self.height = rows;
+        if let Some((mode, hotkeys)) = &self.hotkeys {
+            print!("{}", render_hotkeys(*mode, hotkeys, &self.frame_selected, rows, cols));
+            return;
+        }
         let rows = rows.saturating_sub(1);
         self.ensure_cursor_visible(rows);
         self.cols = cols;
@@ -259,8 +277,12 @@ impl ZellijPlugin for Sidebar {
         }
         if self.height > 0 {
             out.resize(rows, String::new());
-            let style = if self.palette_hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
-            out.push(format!(" {style}⌘{RESET}"));
+            let style = |hovered: bool| if hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
+            let (palette, floating) = (style(self.palette_hovered), style(self.floating_hovered));
+            let (lock_glyph, lock_colour) =
+                if self.locked { ("\u{f023}", "\u{1b}[38;5;203m") } else { ("\u{f09c}", "") };
+            let lock = format!("{}{lock_colour}", style(self.lock_hovered));
+            out.push(format!(" {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET}"));
         }
         print!("{}", out.join("\n"));
     }
@@ -640,8 +662,16 @@ impl Sidebar {
         true
     }
 
+    fn is_lock_button(&self, line: isize, col: usize) -> bool {
+        self.height > 0 && line == self.height as isize - 1 && (4..7).contains(&col)
+    }
+
     fn is_palette_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && col < 3
+        self.height > 0 && line == self.height as isize - 1 && col < 2
+    }
+
+    fn is_floating_button(&self, line: isize, col: usize) -> bool {
+        self.height > 0 && line == self.height as isize - 1 && (2..4).contains(&col)
     }
 
     fn item_at(&self, line: isize) -> Option<usize> {
@@ -665,14 +695,34 @@ impl Sidebar {
     }
 
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+        if self.hotkeys.is_some() {
+            return false;
+        }
         match mouse {
             Mouse::Hover(line, col) => {
                 let palette = self.is_palette_button(line, col);
-                let hovered = if palette { None } else { self.item_at(line) };
-                let changed = hovered != self.hovered || palette != self.palette_hovered;
+                let floating = self.is_floating_button(line, col);
+                let lock = self.is_lock_button(line, col);
+                let hovered = if palette || floating || lock { None } else { self.item_at(line) };
+                let changed = hovered != self.hovered
+                    || palette != self.palette_hovered
+                    || floating != self.floating_hovered
+                    || lock != self.lock_hovered;
                 self.hovered = hovered;
                 self.palette_hovered = palette;
+                self.floating_hovered = floating;
+                self.lock_hovered = lock;
                 changed
+            }
+            Mouse::LeftClick(line, col) if self.is_lock_button(line, col) => {
+                let mode = if self.locked { InputMode::Normal } else { InputMode::Locked };
+                switch_to_input_mode(&mode);
+                true
+            }
+            Mouse::LeftClick(line, col) if self.is_floating_button(line, col) => {
+                let session = self.session_name.clone().unwrap_or_default();
+                run_command(&["sh", "-c", NEW_FLOATING_SCRIPT, "sh", &session], BTreeMap::new());
+                true
             }
             Mouse::LeftClick(line, col) if self.is_palette_button(line, col) => {
                 let session = self.session_name.clone().unwrap_or_default();
@@ -843,6 +893,112 @@ fn fg_escape(colour: PaletteColor) -> String {
 }
 
 /// "╭ name ─────── ✓ ╮": the session name and badge sit in the top edge like a pane title.
+/// The current mode's hotkeys as (keys, label), leaving out bindings shared with Normal
+/// mode and plain mode switches.
+fn mode_hotkeys(mode: &ModeInfo) -> Option<(InputMode, Vec<(String, String)>)> {
+    if matches!(mode.mode, InputMode::Normal | InputMode::Locked) {
+        return None;
+    }
+    let binds_for = |m: InputMode| mode.keybinds.iter().find(|(k, _)| *k == m).map(|(_, b)| b);
+    let normal = binds_for(InputMode::Normal);
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, actions) in binds_for(mode.mode).into_iter().flatten() {
+        if normal.is_some_and(|n| n.iter().any(|(k, a)| k == key && a == actions)) {
+            continue;
+        }
+        let Some(label) = actions_label(actions) else { continue };
+        let key = key.to_string();
+        match grouped.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, keys)) => keys.push(key),
+            None => grouped.push((label, vec![key])),
+        }
+    }
+    grouped.sort_by(|a, b| a.0.cmp(&b.0));
+    let hotkeys = grouped
+        .into_iter()
+        .map(|(label, mut keys)| {
+            keys.sort_by_key(|k| (k.chars().count(), k.clone()));
+            (keys.join("/"), label)
+        })
+        .collect();
+    Some((mode.mode, hotkeys))
+}
+
+fn actions_label(actions: &[Action]) -> Option<String> {
+    let dir = |d: &Direction| format!("{d:?}").to_lowercase();
+    let opt_dir = |d: &Option<Direction>| d.as_ref().map(|d| format!(" {}", dir(d))).unwrap_or_default();
+    let action = actions.iter().find(|a| !matches!(a, Action::SwitchToMode { .. }));
+    let Some(action) = action else {
+        return None;
+    };
+    Some(match action {
+        Action::Resize { resize, direction } => {
+            let verb = if matches!(resize, Resize::Increase) { "Grow" } else { "Shrink" };
+            format!("{verb}{}", opt_dir(direction))
+        }
+        Action::MoveFocus { direction } | Action::MoveFocusOrTab { direction } => format!("Focus {}", dir(direction)),
+        Action::MovePane { direction } => format!("Move pane{}", opt_dir(direction)),
+        Action::MoveTab { direction } => format!("Move tab {}", dir(direction)),
+        Action::NewPane { direction, .. } => format!("New pane{}", opt_dir(direction)),
+        Action::GoToTab { index } => format!("Tab {index}"),
+        Action::GoToNextTab => "Next tab".into(),
+        Action::GoToPreviousTab => "Previous tab".into(),
+        Action::TabNameInput { .. } => "Rename tab".into(),
+        Action::PaneNameInput { .. } => "Rename pane".into(),
+        Action::SessionNameInput { .. } => "Rename session".into(),
+        Action::CloseFocus => "Close pane".into(),
+        Action::ToggleFocusFullscreen => "Fullscreen".into(),
+        Action::TogglePaneEmbedOrFloating => "Float/embed pane".into(),
+        Action::ToggleFloatingPanes => "Toggle floating".into(),
+        Action::ToggleActiveSyncTab => "Sync tab input".into(),
+        Action::LaunchOrFocusPlugin { plugin, .. } => {
+            let url = plugin.location_string();
+            let name = url.rsplit(['/', ':']).next().unwrap_or(&url);
+            name.trim_end_matches(".wasm").to_string()
+        }
+        other => {
+            let debug = format!("{other:?}");
+            let name: String = debug.chars().take_while(|c| c.is_alphanumeric()).collect();
+            humanise(&name)
+        }
+    })
+}
+
+/// `GoToNextTab` → "Go to next tab".
+fn humanise(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push(' ');
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn render_hotkeys(mode: InputMode, hotkeys: &[(String, String)], border: &str, rows: usize, cols: usize) -> String {
+    let width = hotkeys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    let title = humanise(&format!("{mode:?}"));
+    let mut out = vec![render_header(&title, true, AttentionStatus::Idle, 0, border, cols, 0)];
+    // Leave room for the footer.
+    for (keys, label) in hotkeys.iter().take(rows.saturating_sub(2)) {
+        // │ + space + keys + 2 spaces + label + padding + │
+        let inner = cols.saturating_sub(2);
+        let keys = truncate(&format!("{keys:<width$}"), inner.saturating_sub(1));
+        let label = truncate(label, inner.saturating_sub(keys.chars().count() + 3));
+        let pad = " ".repeat(inner.saturating_sub(keys.chars().count() + label.chars().count() + 3));
+        out.push(format!(
+            "{border}│{RESET} \u{1b}[1m{keys}{RESET}  \u{1b}[2m{label}{RESET}{pad}{border}│{RESET}"
+        ));
+    }
+    out.push(render_footer(border, cols));
+    out.resize(rows, String::new());
+    out.truncate(rows);
+    out.join("\n")
+}
+
 fn render_header(
     name: &str,
     current: bool,

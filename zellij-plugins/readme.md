@@ -36,6 +36,10 @@ These are deliberate. Don't simplify them away.
   not just killed, so they don't stay in the list as EXITED.
 - **No flashing when switching sessions.** The sidebar draws as soon as it has
   data and never shows a placeholder message.
+- **Modes show their hotkeys.** In any mode other than Normal or Locked (e.g.
+  after Ctrl+T), the sidebar swaps the list for that mode's hotkeys, read from
+  the live keybinds. Bindings shared with Normal mode and bare mode switches
+  are left out.
 - **The palette (⇧⌘P)** has Rex-style commands. "New Session" lists "Blank new
   session" plus the sessions defined in the *same*
   `~/.config/rex/sessions/*.lua` files Rex uses, so both
