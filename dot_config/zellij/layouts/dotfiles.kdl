@@ -17,13 +17,13 @@ layout {
             pane
         }
     }
-    tab focus=true {
+    tab {
         pane command="hx"
+    }
+    tab focus=true {
+        pane command="lazygit"
     }
     tab {
         pane command="opencode"
-    }
-    tab {
-        pane command="lazygit"
     }
 }
