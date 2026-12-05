@@ -11,3 +11,7 @@
 .config/trackpad.sh
 .config/windowmanager.sh
 .config/zellij/plugins-src
+.config/zellij/layouts/rex.kdl
+.config/zellij/plugins/rex-sidebar.wasm
+.config/zellij/plugins/rex-palette.wasm
+.config/zellij/plugins/rex-dashboard.wasm

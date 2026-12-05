@@ -140,7 +140,7 @@ layout {
   tab {
     pane split_direction=\"vertical\" {
       pane size=30 borderless=true {
-        plugin location=\"file:$HOME/.config/zellij/plugins/rex-sidebar.wasm\"
+        plugin location=\"file:$HOME/.config/zellij/plugins/sidebar.wasm\"
       }
       pane split_direction=\"vertical\" {
         pane command=\"opencode\" focus=true $oc_args

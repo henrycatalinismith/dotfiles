@@ -7,6 +7,7 @@ const RESET: &str = "\u{1b}[0m";
 struct Row {
     session: String,
     tab_position: usize,
+    tab_id: usize,
     program: String,
     label: String,
     detail: String,
@@ -71,7 +72,12 @@ struct Sidebar {
     frame_unselected: String,
     /// Session whose visit the navigator has logged for the dashboard.
     recorded: Option<String>,
+    /// Row under the mouse, which shows a close button.
+    hovered: Option<usize>,
+    cols: usize,
 }
+/// Closes a tab in another session. Zellij.app's environment may not have Homebrew on PATH.
+const CLOSE_TAB_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action close-tab-by-id "$2""#;
 /// Gives the client time to switch away before the session goes, then tells the
 /// sidebars in the session it switched to. Zellij.app's environment may not have
 /// Homebrew on PATH.
@@ -84,7 +90,7 @@ tail -n 200 "$f" > "$f.tmp" && mv "$f.tmp" "$f""#;
 const DASHBOARD_TAB: &str = r#"layout {
     tab name="Dashboard" {
         pane borderless=true {
-            plugin location="file:~/.config/zellij/plugins/rex-dashboard.wasm"
+            plugin location="file:~/.config/zellij/plugins/dashboard.wasm"
         }
     }
 }"#;
@@ -227,6 +233,7 @@ impl ZellijPlugin for Sidebar {
             return;
         }
         self.ensure_cursor_visible(rows);
+        self.cols = cols;
         let mut out = Vec::new();
         let frame = |current: bool| if current { &self.frame_selected } else { &self.frame_unselected };
         for line in self.lines.iter().skip(self.scroll).take(rows) {
@@ -238,7 +245,8 @@ impl ZellijPlugin for Sidebar {
                 Line::Item(i) => {
                     let row = &self.rows[*i];
                     let under_cursor = self.focused && self.cursor == *i;
-                    render_item(row, under_cursor, frame(row.is_current_session), cols, self.ticks)
+                    let hovered = self.hovered == Some(*i);
+                    render_item(row, under_cursor, hovered, frame(row.is_current_session), cols, self.ticks)
                 }
             });
         }
@@ -516,6 +524,7 @@ impl Sidebar {
                 self.rows.push(Row {
                     session: s.name.clone(),
                     tab_position: t.position,
+                    tab_id: t.tab_id,
                     program,
                     label,
                     detail,
@@ -619,12 +628,39 @@ impl Sidebar {
         true
     }
 
+    fn item_at(&self, line: isize) -> Option<usize> {
+        match self.lines.get(self.scroll + line.max(0) as usize) {
+            Some(Line::Item(i)) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn close_row(&mut self, i: usize) {
+        let Some(row) = self.rows.get(i).cloned() else { return };
+        if row.is_current_session {
+            self.close_tab(row.tab_position);
+        } else {
+            let id = row.tab_id.to_string();
+            run_command(&["sh", "-c", CLOSE_TAB_SCRIPT, "sh", &row.session, &id], BTreeMap::new());
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
         match mouse {
-            Mouse::LeftClick(line, _) => {
-                let idx = self.scroll + line.max(0) as usize;
-                if let Some(Line::Item(i)) = self.lines.get(idx) {
-                    let i = *i;
+            Mouse::Hover(line, _) => {
+                let hovered = self.item_at(line);
+                let changed = hovered != self.hovered;
+                self.hovered = hovered;
+                changed
+            }
+            Mouse::LeftClick(line, col) => {
+                if let Some(i) = self.item_at(line) {
+                    // The close button sits just inside the right border.
+                    if col + 4 >= self.cols && col + 1 < self.cols {
+                        self.close_row(i);
+                        self.hovered = None;
+                        return true;
+                    }
                     // Hand focus back to this tab's terminal before switching away.
                     focus_previous_pane();
                     self.focused = false;
@@ -815,12 +851,12 @@ fn render_footer(border: &str, cols: usize) -> String {
     format!("{border}╰{}╯{RESET}", "─".repeat(cols.saturating_sub(2)))
 }
 
-fn render_item(row: &Row, under_cursor: bool, border: &str, cols: usize, ticks: u32) -> String {
-    let inner = render_item_inner(row, under_cursor, cols.saturating_sub(2), ticks);
+fn render_item(row: &Row, under_cursor: bool, hovered: bool, border: &str, cols: usize, ticks: u32) -> String {
+    let inner = render_item_inner(row, under_cursor, hovered, cols.saturating_sub(2), ticks);
     format!("{border}│{RESET}{inner}{border}│{RESET}")
 }
 
-fn render_item_inner(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> String {
+fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, ticks: u32) -> String {
     let (glyph, chip_bg, chip_fg) = icon_for(&row.program);
     let highlighted = row.is_current_session && row.is_active_tab;
     // Matches lazygit's darkstar selectedLineBgColor.
@@ -848,7 +884,7 @@ fn render_item_inner(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> 
 
     // " G  label detail   ✓  " — chip is 3 cells wide so the glyph lines up with the
     // session name, then 1 gap, and the badge takes 3 cells on the right when present.
-    let used = 3 + 1 + if badge.is_some() { 3 } else { 0 };
+    let used = 3 + 1 + if badge.is_some() { 3 } else { 0 } + if hovered { 2 } else { 0 };
     let avail = cols.saturating_sub(used + 1);
     let label = truncate(&row.label, avail);
     let label_len = label.chars().count();
@@ -864,9 +900,10 @@ fn render_item_inner(row: &Row, under_cursor: bool, cols: usize, ticks: u32) -> 
         Some((mark, colour)) => format!("{colour}{mark}{row_bg}  "),
         None => String::new(),
     };
+    let close = if hovered { format!("\u{1b}[38;5;203m×{row_bg} ") } else { String::new() };
 
     format!(
-        "{chip}{RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{badge}{RESET}",
+        "{chip}{RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{badge}{close}{RESET}",
         " ".repeat(pad)
     )
 }

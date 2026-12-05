@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use zellij_tile::prelude::*;
 
 const RESET: &str = "\u{1b}[0m";
-/// Prints $HOME, then each session spec preceded by an ASCII record separator line.
-const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/rex/sessions/*.lua; do [ -f "$f" ] && printf '\036\n' && cat "$f"; done"#;
-// Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
-const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
+/// Prints $HOME, then each session layout's name and contents, preceded by an ASCII
+/// record separator line. dashboard, opencode and sidebar are layouts but not sessions.
+const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|opencode|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
+// Baked in at build time; rerun build.sh after editing layouts/sidebar.kdl.
+const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/sidebar.kdl");
 
 #[derive(Clone, PartialEq)]
 enum Action {
@@ -23,12 +24,11 @@ enum Action {
     StartSession(usize),
 }
 
-/// A Rex session spec from ~/.config/rex/sessions/*.lua, so both apps share one list.
+/// A session layout from ~/.config/zellij/layouts/*.kdl.
 #[derive(Clone)]
 struct SessionSpec {
     label: String,
     cwd: String,
-    tabs: Vec<(Vec<String>, bool)>,
 }
 
 #[derive(Clone)]
@@ -304,31 +304,9 @@ impl Palette {
             switch_session(Some(&spec.label));
             return;
         }
-        // Reuse rex.kdl's tab templates, so every tab gets the sidebar.
-        let base = NEW_SESSION_LAYOUT;
-        let head = &base[..base.rfind("    tab {").unwrap_or(base.len())];
-        let mut layout = head.replacen("layout {", &format!("layout {{\n    cwd {}", kdl_string(&spec.cwd)), 1);
-        if spec.tabs.is_empty() {
-            layout.push_str("    tab {\n        pane\n    }\n");
-        }
-        for (command, active) in &spec.tabs {
-            let Some((program, args)) = command.split_first() else { continue };
-            let focus = if *active { " focus=true" } else { "" };
-            let args = if args.is_empty() {
-                String::new()
-            } else {
-                let quoted: Vec<String> = args.iter().map(|a| kdl_string(a)).collect();
-                format!(" {{ args {}; }}", quoted.join(" "))
-            };
-            layout.push_str(&format!(
-                "    tab{focus} {{\n        pane command={} close_on_exit=true{args}\n    }}\n",
-                kdl_string(program),
-            ));
-        }
-        layout.push_str("}\n");
         switch_session_with_layout(
             Some(&spec.label),
-            LayoutInfo::Stringified(layout),
+            LayoutInfo::File(spec.label.clone(), LayoutMetadata::default()),
             Some(PathBuf::from(&spec.cwd)),
         );
     }
@@ -432,7 +410,7 @@ impl Palette {
                 config.insert("mode".to_string(), "navigator".to_string());
                 pipe_message_to_plugin(
                     MessageToPlugin::new("close-tab")
-                        .with_plugin_url("file:~/.config/zellij/plugins/rex-sidebar.wasm")
+                        .with_plugin_url("file:~/.config/zellij/plugins/sidebar.wasm")
                         .with_plugin_config(config),
                 );
             }
@@ -572,8 +550,7 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i64> {
     Some(score)
 }
 
-/// Reads just enough of the Lua session specs for the shapes in ~/.config/rex/sessions:
-/// `label = "…"`, `cwd = "…"` and one `{ command = { "prog", "arg" }, active = true }` per line.
+/// Takes each layout's name and its first `cwd "…"` line, which is the layout-wide one.
 fn parse_specs(out: &str) -> Vec<SessionSpec> {
     let mut chunks = out.split("\u{1e}\n");
     let home = chunks.next().unwrap_or("").trim().to_string();
@@ -583,38 +560,19 @@ fn parse_specs(out: &str) -> Vec<SessionSpec> {
     };
     chunks
         .filter_map(|chunk| {
-            let mut label = None;
-            let mut cwd = None;
-            let mut tabs = Vec::new();
-            for line in chunk.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.split_once("command").map(|(_, r)| r) {
-                    let inner = rest.split_once('{').and_then(|(_, r)| r.split_once('}')).map(|(i, _)| i);
-                    let words = inner.map(quoted_strings).unwrap_or_default();
-                    if !words.is_empty() {
-                        tabs.push((words, line.contains("active") && line.contains("true")));
-                    }
-                } else if line.starts_with("label") && label.is_none() {
-                    label = quoted_strings(line).into_iter().next();
-                } else if line.starts_with("cwd") && cwd.is_none() {
-                    cwd = quoted_strings(line).into_iter().next();
-                }
-            }
-            Some(SessionSpec {
-                label: label?,
-                cwd: expand(cwd.unwrap_or_else(|| "~".into())),
-                tabs,
-            })
+            let mut lines = chunk.lines();
+            let label = lines.next()?.trim().to_string();
+            let cwd = lines
+                .map(str::trim)
+                .find(|l| l.starts_with("cwd "))
+                .and_then(|l| quoted_strings(l).into_iter().next());
+            Some(SessionSpec { label, cwd: expand(cwd.unwrap_or_else(|| "~".into())) })
         })
         .collect()
 }
 
 fn quoted_strings(s: &str) -> Vec<String> {
     s.split('"').skip(1).step_by(2).map(str::to_string).collect()
-}
-
-fn kdl_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn tildify(path: &str) -> String {

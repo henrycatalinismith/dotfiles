@@ -23,7 +23,7 @@ ui {
 // One headless sidebar instance per session handles Ctrl+Tab and Super w.
 // Its URL and mode must match the MessagePlugin binds below and the palette.
 load_plugins {
-  "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+  "file:~/.config/zellij/plugins/sidebar.wasm" {
     mode "navigator"
   }
 }
@@ -44,7 +44,7 @@ keybinds {
     // closing the last tab doesn't close the window.
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
     bind "Super w" {
-      MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
         name "close-pane"
         mode "navigator"
       }
@@ -68,19 +68,19 @@ keybinds {
     // Jump to whatever finished, failed or is waiting on you.
     bind "Super j" { GoToNextAttention; }
     bind "Ctrl Tab" {
-      MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
         name "next"
         mode "navigator"
       }
     }
     bind "Ctrl Shift Tab" {
-      MessagePlugin "file:~/.config/zellij/plugins/rex-sidebar.wasm" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
         name "prev"
         mode "navigator"
       }
     }
     bind "Super Shift p" {
-      LaunchOrFocusPlugin "file:~/.config/zellij/plugins/rex-palette.wasm" {
+      LaunchOrFocusPlugin "file:~/.config/zellij/plugins/palette.wasm" {
         floating true
         move_to_focused_tab true
       }

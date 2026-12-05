@@ -3,31 +3,16 @@ use std::path::PathBuf;
 use zellij_tile::prelude::*;
 
 const RESET: &str = "\u{1b}[0m";
-/// Prints each rex session definition as an `S\tlabel\tcwd` line followed by a
-/// `T\tcmd\targ…` line per tab.
-const SESSIONS_SCRIPT: &str = r#"for f in "$HOME"/.config/rex/sessions/*.lua; do
-  [ -f "$f" ] || continue
-  awk -v home="$HOME" '
-    /label *=/ { match($0, /"[^"]*"/); l = substr($0, RSTART + 1, RLENGTH - 2) }
-    /cwd *=/ { match($0, /"[^"]*"/); c = substr($0, RSTART + 1, RLENGTH - 2); sub(/^~/, home, c) }
-    /command *=/ {
-      s = $0; sub(/.*command *= *\{/, "", s); sub(/\}.*/, "", s); t = ""
-      while (match(s, /"[^"]*"/)) { t = t "\t" substr(s, RSTART + 1, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) }
-      tabs[n++] = t
-    }
-    END { if (l == "") { l = FILENAME; sub(/.*\//, "", l); sub(/\.lua$/, "", l) } if (c == "") c = home
-          printf "S\t%s\t%s\n", l, c; for (i = 0; i < n; i++) printf "T%s\n", tabs[i] }' "$f"
-done"#;
+/// Prints $HOME, then each session layout's name and contents, preceded by an ASCII
+/// record separator line. dashboard, opencode and sidebar are layouts but not sessions.
+const SESSIONS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|opencode|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
 /// Gives the client time to switch away before the dashboard's own session goes.
 const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
-// Baked in at build time; rerun build.sh after editing layouts/rex.kdl.
-const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/rex.kdl");
 
 struct Defined {
     name: String,
     cwd: String,
-    /// Each tab's command and args; empty means a plain shell tab.
-    tabs: Vec<Vec<String>>,
+    tabs: usize,
 }
 
 #[derive(Default)]
@@ -75,7 +60,7 @@ impl ZellijPlugin for Dashboard {
                 true
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("sessions") => {
-                self.parse_sessions(&String::from_utf8_lossy(&stdout));
+                self.sessions = parse_sessions(&String::from_utf8_lossy(&stdout));
                 self.loaded = true;
                 true
             }
@@ -128,7 +113,7 @@ impl ZellijPlugin for Dashboard {
             "─".repeat(width.saturating_sub(4 + title.chars().count()))
         ));
         if items.is_empty() {
-            let msg = if self.loaded { "No sessions in ~/.config/rex/sessions" } else { "" };
+            let msg = if self.loaded { "No layouts in ~/.config/zellij/layouts" } else { "" };
             let pad = inner.saturating_sub(2 + msg.chars().count());
             out.push(format!(
                 "{left}{border}│{RESET}  \u{1b}[38;5;243m{msg}{RESET}{}{border}│{RESET}",
@@ -149,26 +134,6 @@ impl ZellijPlugin for Dashboard {
 }
 
 impl Dashboard {
-    fn parse_sessions(&mut self, out: &str) {
-        let mut sessions: Vec<Defined> = Vec::new();
-        for line in out.lines() {
-            let mut fields = line.split('\t');
-            match fields.next() {
-                Some("S") => {
-                    let (Some(name), Some(cwd)) = (fields.next(), fields.next()) else { continue };
-                    sessions.push(Defined { name: name.into(), cwd: cwd.into(), tabs: Vec::new() });
-                }
-                Some("T") => {
-                    if let Some(s) = sessions.last_mut() {
-                        s.tabs.push(fields.filter(|f| !f.is_empty()).map(String::from).collect());
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.sessions = sessions;
-    }
-
     fn current(&self) -> Option<&str> {
         self.live.iter().find(|s| s.is_current_session).map(|s| s.name.as_str())
     }
@@ -188,7 +153,7 @@ impl Dashboard {
         };
         let live = self.live.iter().any(|s| s.name == r.name);
         let marker = if live { "\u{1b}[38;5;114m●" } else { " " };
-        let right = match r.tabs.len() {
+        let right = match r.tabs {
             0 | 1 => String::new(),
             n => format!("{n} tabs"),
         };
@@ -224,16 +189,17 @@ impl Dashboard {
     }
 
     fn open_selected(&mut self) {
-        let Some(r) = self.items().get(self.selected).map(|r| (r.name.clone(), r.cwd.clone(), r.tabs.clone())) else {
+        let Some((name, cwd)) = self.items().get(self.selected).map(|r| (r.name.clone(), r.cwd.clone())) else {
             return;
         };
-        let (name, cwd, tabs) = r;
         if self.live.iter().any(|s| s.name == name) {
             switch_session(Some(&name));
         } else {
-            let layout = session_layout(&tabs);
-            let layout = layout.replacen("layout {", &format!("layout {{\n    cwd {}", kdl_string(&cwd)), 1);
-            switch_session_with_layout(Some(&name), LayoutInfo::Stringified(layout), Some(PathBuf::from(&cwd)));
+            switch_session_with_layout(
+                Some(&name),
+                LayoutInfo::File(name.clone(), LayoutMetadata::default()),
+                Some(PathBuf::from(&cwd)),
+            );
         }
         match (self.alone(), self.current().map(str::to_string)) {
             (true, Some(current)) => {
@@ -253,31 +219,31 @@ impl Dashboard {
     }
 }
 
-/// `rex.kdl` with its single shell tab swapped for one tab per defined command.
-fn session_layout(tabs: &[Vec<String>]) -> String {
-    let default_tab = "    tab {\n        pane\n    }\n";
-    if tabs.is_empty() || !NEW_SESSION_LAYOUT.contains(default_tab) {
-        return NEW_SESSION_LAYOUT.to_string();
-    }
-    let mut out = String::new();
-    for (i, cmd) in tabs.iter().enumerate() {
-        let focus = if i == 0 { " focus=true" } else { "" };
-        match cmd.split_first() {
-            Some((program, args)) => {
-                let name = program.rsplit('/').next().unwrap_or(program);
-                out += &format!("    tab name={}{focus} {{\n        pane command={}", kdl_string(name), kdl_string(program));
-                if args.is_empty() {
-                    out += "\n";
-                } else {
-                    let args: Vec<String> = args.iter().map(|a| kdl_string(a)).collect();
-                    out += &format!(" {{\n            args {}\n        }}\n", args.join(" "));
-                }
-                out += "    }\n";
-            }
-            None => out += &format!("    tab{focus} {{\n        pane\n    }}\n"),
-        }
-    }
-    NEW_SESSION_LAYOUT.replacen(default_tab, &out, 1)
+/// Takes each layout's name, its first `cwd "…"` line (the layout-wide one) and its tab count.
+fn parse_sessions(out: &str) -> Vec<Defined> {
+    let mut chunks = out.split("\u{1e}\n");
+    let home = chunks.next().unwrap_or("").trim().to_string();
+    let expand = |p: String| match p.strip_prefix('~') {
+        Some(rest) => format!("{home}{rest}"),
+        None => p,
+    };
+    chunks
+        .filter_map(|chunk| {
+            let mut lines = chunk.lines().map(str::trim);
+            let name = lines.next()?.to_string();
+            let lines: Vec<&str> = lines.collect();
+            let cwd = lines
+                .iter()
+                .find(|l| l.starts_with("cwd "))
+                .and_then(|l| quoted_strings(l).into_iter().next());
+            let tabs = lines.iter().filter(|l| l.starts_with("tab ") || **l == "tab").count();
+            Some(Defined { name, cwd: expand(cwd.unwrap_or_else(|| "~".into())), tabs })
+        })
+        .collect()
+}
+
+fn quoted_strings(s: &str) -> Vec<String> {
+    s.split('"').skip(1).step_by(2).map(str::to_string).collect()
 }
 
 fn fg_escape(colour: PaletteColor) -> String {
@@ -285,10 +251,6 @@ fn fg_escape(colour: PaletteColor) -> String {
         PaletteColor::Rgb((r, g, b)) => format!("\u{1b}[38;2;{r};{g};{b}m"),
         PaletteColor::EightBit(n) => format!("\u{1b}[38;5;{n}m"),
     }
-}
-
-fn kdl_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn tildify(path: &str) -> String {

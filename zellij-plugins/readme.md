@@ -6,7 +6,7 @@ the reference: when in doubt about how something should behave, do what Rex
 does.
 
 `build.sh` builds them all to wasm and installs them to
-`~/.config/zellij/plugins/rex-{sidebar,palette,dashboard}.wasm`. chezmoi runs it
+`~/.config/zellij/plugins/{sidebar,palette,dashboard}.wasm`. chezmoi runs it
 whenever the source changes (`.chezmoiscripts/run_onchange_after_build-zellij-plugins.sh.tmpl`).
 This directory is in `.chezmoiignore`, so the source itself isn't installed.
 
@@ -44,7 +44,7 @@ These are deliberate. Don't simplify them away.
 ## How it fits together
 
 - **sidebar, one per tab**: from the layout templates in
-  `dot_config/zellij/layouts/rex.kdl`. Draws the list and handles mouse and
+  `dot_config/zellij/layouts/sidebar.kdl`. Draws the list and handles mouse and
   keys when focused. Also closes its tab once the last terminal in it exits.
 - **sidebar, `mode "navigator"`, one per session**: hidden, loaded from
   `load_plugins` in `config.kdl`. Receives `next`, `prev`, `close-tab` and
@@ -60,7 +60,7 @@ These are deliberate. Don't simplify them away.
   the last tab of the last session when you close it. Opening a session from a dashboard that's
   alone in its session deletes that throwaway session. Each definition's
   `label`, `cwd` and `tabs` (`command = { … }`) are scraped with awk, so keep
-  them one per line. Sessions that aren't running are created with `rex.kdl`
+  them one per line. Sessions that aren't running are created with `sidebar.kdl`
   in that cwd, with one tab per defined command.
 
 The plugin address and `mode "navigator"` must match exactly in three places
@@ -88,7 +88,7 @@ or messages silently go nowhere: `load_plugins` and the keybinds in
 - **The opencode fallback** for the working spinner reads opencode's SQLite
   database and matches panes titled `OC | <session title>`.
 - **The palette's "Blank new session"** layout is baked in at build time from
-  `rex.kdl`. Rebuild after editing it.
+  `sidebar.kdl`. Rebuild after editing it.
 
 ## Testing and debugging
 

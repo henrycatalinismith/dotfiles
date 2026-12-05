@@ -2,7 +2,7 @@
 layout {
     pane split_direction="vertical" {
         pane size=30 borderless=true {
-            plugin location="file:~/.config/zellij/plugins/rex-sidebar.wasm"
+            plugin location="file:~/.config/zellij/plugins/sidebar.wasm"
         }
         pane command="opencode" focus=true
     }

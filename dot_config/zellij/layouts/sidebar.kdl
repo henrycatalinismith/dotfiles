@@ -2,7 +2,7 @@ layout {
     default_tab_template {
         pane split_direction="vertical" {
             pane size=30 borderless=true {
-                plugin location="file:~/.config/zellij/plugins/rex-sidebar.wasm"
+                plugin location="file:~/.config/zellij/plugins/sidebar.wasm"
             }
             children
         }
@@ -10,7 +10,7 @@ layout {
     new_tab_template {
         pane split_direction="vertical" {
             pane size=30 borderless=true {
-                plugin location="file:~/.config/zellij/plugins/rex-sidebar.wasm"
+                plugin location="file:~/.config/zellij/plugins/sidebar.wasm"
             }
             pane
         }
