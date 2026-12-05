@@ -90,7 +90,7 @@ keybinds {
 
 terminal {
   font "Lilex"
-  font_size 16
+  font_size 15
   window_decorations false
   theme {
     cursor "#87979c"
