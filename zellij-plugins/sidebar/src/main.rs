@@ -156,9 +156,10 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
-        // Stay blank until permissions are confirmed. Fresh instances in a newly visited
-        // session get the (cached) grant a frame or two after their first render.
-        if self.navigator || !self.permitted {
+        // Zellij.app reloads every plugin on each session switch, and the (cached) permission
+        // grant lands tens of ms after the first renders. Session data arrives sooner, so draw
+        // as soon as there's something to show.
+        if self.navigator || (!self.permitted && self.rows.is_empty()) {
             return;
         }
         self.ensure_cursor_visible(rows);
