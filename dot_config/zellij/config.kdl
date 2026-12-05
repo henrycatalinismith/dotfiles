@@ -93,24 +93,6 @@ terminal {
   font_size 16
   window_decorations false
   theme {
-    foreground "#d4e5ea"
-    background "#05181d"
     cursor "#87979c"
-    black "#728186"
-    red "#f1302f"
-    green "#758705"
-    yellow "#9f7903"
-    blue "#0484ce"
-    magenta "#e5348c"
-    cyan "#088e85"
-    white "#a9babf"
-    bright_black "#87979c"
-    bright_red "#ff776b"
-    bright_green "#95ab07"
-    bright_yellow "#ca9a01"
-    bright_blue "#39a8f8"
-    bright_magenta "#ff6ead"
-    bright_cyan "#2ab3a8"
-    bright_white "#d4e5ea"
   }
 }
