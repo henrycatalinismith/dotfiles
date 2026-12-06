@@ -5,19 +5,19 @@ use zellij_tile::prelude::*;
 mod logical;
 mod palette;
 
-use palette::{Action, Input, Item, Page, Palette, Prompt, SessionSpec};
+use palette::{Action, Input, Item, Page, Palette, Prompt, ProjectSpec};
 
 const RESET: &str = "\u{1b}[0m";
 
 #[derive(Clone)]
 struct Row {
-    session: String,
+    project: String,
     tab_position: usize,
     tab_id: usize,
     program: String,
     label: String,
     detail: String,
-    is_current_session: bool,
+    is_current_project: bool,
     is_active_tab: bool,
     status: AttentionStatus,
 }
@@ -33,7 +33,7 @@ const BUTTONS: [View; 3] = [View::List, View::Inbox, View::Palette];
 enum View {
     #[default]
     List,
-    /// The tabs that need you, from every session, replace the sessions.
+    /// The tabs that need you, from every project, replace the projects.
     Inbox,
     Palette,
 }
@@ -41,7 +41,7 @@ enum View {
 enum Line {
     Header(String, bool, AttentionStatus),
     Item(usize),
-    /// The gap between one session's tabs and the next session's divider.
+    /// The gap between one project's tabs and the next project's divider.
     Gap,
 }
 
@@ -64,10 +64,8 @@ struct Sidebar {
     /// Foreground escapes for the theme's selected and unselected pane frames.
     frame_selected: String,
     frame_unselected: String,
-    /// Session whose visit the navigator has logged for the dashboard.
-    recorded: Option<String>,
-    /// The last session you were in, which unnamed new tabs join.
-    last_session: Option<String>,
+    /// The last project you were in, which unnamed new tabs join.
+    last_project: Option<String>,
     /// Row under the mouse, which shows a close button.
     hovered: Option<usize>,
     cols: usize,
@@ -80,16 +78,12 @@ struct Sidebar {
     inbox_rows: Vec<usize>,
     inbox_scroll: usize,
     palette: Palette,
-    /// Session layouts for the palette's New Session page, and the $HOME they were read with.
-    specs: Vec<SessionSpec>,
+    /// Project layouts for the palette's New Project page, and the $HOME they were read with.
+    specs: Vec<ProjectSpec>,
     home: String,
 }
 /// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
 const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
-/// Appends a visit to the log the dashboard reads, keeping it short.
-const RECORD_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/recent-sessions"; mkdir -p "$d"
-printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$f"
-tail -n 200 "$f" > "$f.tmp" && mv "$f.tmp" "$f""#;
 const DASHBOARD_TAB: &str = r#"layout {
     tab name="Dashboard" {
         pane borderless=true {
@@ -165,7 +159,6 @@ impl ZellijPlugin for Sidebar {
                 self.current_tabs = tabs;
                 self.claim_new_tabs();
                 self.rebuild();
-                self.record_visit();
                 true
             }
             Event::PaneUpdate(panes) => {
@@ -183,7 +176,6 @@ impl ZellijPlugin for Sidebar {
                 self.close_tab_if_orphaned(&panes);
                 self.current_panes = panes;
                 self.rebuild();
-                self.record_visit();
                 true
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
@@ -201,7 +193,7 @@ impl ZellijPlugin for Sidebar {
         // The (cached) permission grant lands tens of ms after the first renders. Tab data
         // arrives sooner, so draw as soon as there's something to show.
         // Sidebars in background tabs only get their ModeUpdate once their tab is first
-        // focused. Until then the frame colours are unset and every session's box would be
+        // focused. Until then the frame colours are unset and every project's box would be
         // drawn in the default foreground, which looks like the selected frame.
         if self.navigator || self.frame_selected.is_empty() || (!self.permitted && self.rows.is_empty()) {
             return;
@@ -282,24 +274,15 @@ impl ZellijPlugin for Sidebar {
             "prev" => self.step(focused_tab, -1),
             "close-tab" => self.close_tab(focused_tab),
             "close-pane" => self.close_pane(focused_tab),
-            "close-session" => {
-                if let Some(session) = logical::current(&self.current_tabs).map(str::to_string) {
-                    self.close_session(&session);
-                }
-            }
             "tab-next" => self.step_within(focused_tab, 1),
             "tab-prev" => self.step_within(focused_tab, -1),
             "new-tab" => {
-                let session = self.session_for_new_tab();
-                logical::new_blank_tab(&session, self.focused_cwd().as_deref());
+                let project = self.project_for_new_tab();
+                logical::new_blank_tab(&project, self.focused_cwd().as_deref());
             }
             "new-opencode" => {
-                let session = self.session_for_new_tab();
-                logical::new_opencode_tab(&session, self.focused_cwd().as_deref());
-            }
-            "new-session" => {
-                let session = logical::fresh_name(&self.current_tabs);
-                logical::new_blank_tab(&session, None);
+                let project = self.project_for_new_tab();
+                logical::new_opencode_tab(&project, self.focused_cwd().as_deref());
             }
             "palette" => self.forward_palette(),
             name => {
@@ -352,7 +335,7 @@ impl Sidebar {
     }
 
     /// Closes a tab without letting the last one take the whole window with it. If you're
-    /// looking at it, you move to another tab in its session, or to the next session after
+    /// looking at it, you move to another tab in its project, or to the next project after
     /// its last tab. The last tab of all is swapped for the dashboard.
     fn close_tab(&mut self, tab_position: usize) {
         let Some(i) = self.rows.iter().position(|r| r.tab_position == tab_position) else {
@@ -363,8 +346,8 @@ impl Sidebar {
             let sibling = self.rows[i + 1..]
                 .iter()
                 .chain(self.rows[..i].iter().rev())
-                .find(|r| r.session == row.session);
-            match sibling.or_else(|| self.next_session_first_row(&row.session)) {
+                .find(|r| r.project == row.project);
+            match sibling.or_else(|| self.next_project_first_row(&row.project)) {
                 Some(next) => switch_tab_to(next.tab_position as u32 + 1),
                 None => {
                     new_tabs_with_layout(DASHBOARD_TAB);
@@ -374,11 +357,11 @@ impl Sidebar {
         close_tab_with_id(row.tab_id as u64);
     }
 
-    /// Closes every tab in a session, moving you to the next session first if you're in it.
-    fn close_session(&mut self, session: &str) {
-        let tabs: Vec<&Row> = self.rows.iter().filter(|r| r.session == session).collect();
+    /// Closes every tab in a project, moving you to the next project first if you're in it.
+    fn close_project(&mut self, project: &str) {
+        let tabs: Vec<&Row> = self.rows.iter().filter(|r| r.project == project).collect();
         if tabs.iter().any(|r| r.is_active_tab) {
-            match self.next_session_first_row(session) {
+            match self.next_project_first_row(project) {
                 Some(next) => switch_tab_to(next.tab_position as u32 + 1),
                 None => {
                     new_tabs_with_layout(DASHBOARD_TAB);
@@ -390,46 +373,46 @@ impl Sidebar {
         }
     }
 
-    /// The first tab of the session after this one in sidebar order, wrapping around.
-    fn next_session_first_row(&self, session: &str) -> Option<&Row> {
-        let start = self.rows.iter().rposition(|r| r.session == session)?;
+    /// The first tab of the project after this one in sidebar order, wrapping around.
+    fn next_project_first_row(&self, project: &str) -> Option<&Row> {
+        let start = self.rows.iter().rposition(|r| r.project == project)?;
         let len = self.rows.len();
-        let next = (1..len).map(|d| &self.rows[(start + d) % len]).find(|r| r.session != session)?;
-        self.rows.iter().find(|r| r.session == next.session)
+        let next = (1..len).map(|d| &self.rows[(start + d) % len]).find(|r| r.project != project)?;
+        self.rows.iter().find(|r| r.project == next.project)
     }
 
-    /// Keeps every tab named `{session}/{tab_id}`. Tabs Zellij named itself (from
-    /// `zellij action new-tab`, say) join the last session you were in, or a new one.
+    /// Keeps every tab named `{project}/{tab_id}`. Tabs Zellij named itself (from
+    /// `zellij action new-tab`, say) join the last project you were in, or a new one.
     fn claim_new_tabs(&mut self) {
         if !self.navigator || !self.permitted {
             return;
         }
         if let Some(t) = self.current_tabs.iter().find(|t| t.active && logical::is_prefixed(&t.name)) {
-            self.last_session = Some(logical::session_of(&t.name).to_string());
+            self.last_project = Some(logical::project_of(&t.name).to_string());
         }
         let mut fresh = None;
         for t in &self.current_tabs {
-            let session = if logical::is_default_name(&t.name) {
-                match &self.last_session {
+            let project = if logical::is_default_name(&t.name) {
+                match &self.last_project {
                     Some(s) => s.clone(),
                     None => fresh.get_or_insert_with(|| logical::fresh_name(&self.current_tabs)).clone(),
                 }
             } else if logical::is_prefixed(&t.name) {
-                logical::session_of(&t.name).to_string()
+                logical::project_of(&t.name).to_string()
             } else {
                 continue;
             };
-            let name = logical::full_name(&session, Some(t.tab_id));
+            let name = logical::full_name(&project, Some(t.tab_id));
             if t.name != name {
                 rename_tab_with_id(t.tab_id as u64, name);
             }
         }
     }
 
-    /// The session ⌘T adds to: the one you're in, or a new one from the dashboard.
-    fn session_for_new_tab(&self) -> String {
+    /// The project ⌘T adds to: the one you're in, or a new one from the dashboard.
+    fn project_for_new_tab(&self) -> String {
         match self.current_tabs.iter().find(|t| t.active) {
-            Some(t) if logical::is_prefixed(&t.name) => logical::session_of(&t.name).to_string(),
+            Some(t) if logical::is_prefixed(&t.name) => logical::project_of(&t.name).to_string(),
             _ => logical::fresh_name(&self.current_tabs),
         }
     }
@@ -443,45 +426,19 @@ impl Sidebar {
         get_pane_cwd(PaneId::Terminal(pane.id)).ok().map(|c| c.display().to_string())
     }
 
-    /// Logs each visit to a session for the dashboard's recent list. Sessions holding only
-    /// the dashboard have no terminals and aren't logged.
-    fn record_visit(&mut self) {
-        if !self.navigator || !self.permitted {
-            return;
-        }
-        let Some(name) = logical::current(&self.current_tabs).map(str::to_string) else {
-            return;
-        };
-        if self.recorded.as_ref() == Some(&name) {
-            return;
-        }
-        let Some(position) = self.current_tabs.iter().find(|t| t.active).map(|t| t.position) else {
-            return;
-        };
-        let Some(panes) = self.current_panes.panes.get(&position) else { return };
-        let mut terminals = panes.iter().filter(|p| !p.is_plugin && !p.is_floating);
-        let Some(pane) = terminals.clone().find(|p| p.is_focused).or_else(|| terminals.next()) else {
-            return;
-        };
-        let Ok(cwd) = get_pane_cwd(PaneId::Terminal(pane.id)) else { return };
-        let cwd = cwd.display().to_string();
-        run_command(&["sh", "-c", RECORD_SCRIPT, "sh", &name, &cwd], BTreeMap::new());
-        self.recorded = Some(name);
-    }
-
     fn rebuild(&mut self) {
         let previous = self.rows.get(self.cursor).map(|r| r.tab_id);
         self.rows.clear();
         self.lines.clear();
         let current = logical::current(&self.current_tabs).map(str::to_string);
-        for (session, tabs) in logical::groups(&self.current_tabs) {
-            let is_current = current.as_deref() == Some(session.as_str());
+        for (project, tabs) in logical::groups(&self.current_tabs) {
+            let is_current = current.as_deref() == Some(project.as_str());
             if !self.lines.is_empty() {
                 self.lines.push(Line::Gap);
             }
             let header = self.lines.len();
-            self.lines.push(Line::Header(session.clone(), is_current, AttentionStatus::Idle));
-            let mut session_status = AttentionStatus::Idle;
+            self.lines.push(Line::Header(project.clone(), is_current, AttentionStatus::Idle));
+            let mut project_status = AttentionStatus::Idle;
             for t in tabs {
                 let tab_panes = self.current_panes.panes.get(&t.position);
                 let (program, label, detail) = tab_label(t, tab_panes);
@@ -491,23 +448,23 @@ impl Sidebar {
                     AttentionStatus::NewOutput if program == "lazygit" => AttentionStatus::Idle,
                     s => s,
                 };
-                session_status = session_status.max(status);
+                project_status = project_status.max(status);
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
-                    session: session.clone(),
+                    project: project.clone(),
                     tab_position: t.position,
                     tab_id: t.tab_id,
                     program,
                     label,
                     detail,
-                    is_current_session: is_current,
+                    is_current_project: is_current,
                     is_active_tab: t.active,
                     status,
                 });
             }
-            // The status badge only summarises sessions you can't see the tabs of at a glance.
-            let status = if is_current { AttentionStatus::Idle } else { session_status };
-            self.lines[header] = Line::Header(session, is_current, status);
+            // The status badge only summarises projects you can't see the tabs of at a glance.
+            let status = if is_current { AttentionStatus::Idle } else { project_status };
+            self.lines[header] = Line::Header(project, is_current, status);
         }
 
         let rank = |r: &Row| match r.status {
@@ -529,7 +486,7 @@ impl Sidebar {
             _ => self
                 .rows
                 .iter()
-                .position(|r| r.is_current_session && r.is_active_tab)
+                .position(|r| r.is_current_project && r.is_active_tab)
                 .unwrap_or(0),
         };
     }
@@ -543,9 +500,9 @@ impl Sidebar {
             out.push(format!("{border}│{RESET} \u{1b}[2m{text}{RESET}{}{border}│{RESET}", " ".repeat(pad)));
         }
         for &i in self.inbox_rows.iter().skip(self.inbox_scroll).take(body) {
-            // Rows from every session share the box, so say which session each is from.
+            // Rows from every project share the box, so say which project each is from.
             let mut row = self.rows[i].clone();
-            row.detail = row.session.clone();
+            row.detail = row.project.clone();
             let under_cursor = self.focused && self.cursor == i;
             let hovered = self.hovered == Some(i);
             out.push(render_item(&row, under_cursor, hovered, border, cols, self.ticks));
@@ -613,35 +570,35 @@ impl Sidebar {
         }
     }
 
-    /// Walks the sidebar order, so the last tab of one session leads into the next session.
+    /// Walks the sidebar order, so the last tab of one project leads into the next project.
     fn step(&mut self, focused_tab: usize, delta: isize) {
         let Some(here) = self.rows.iter().position(|r| r.tab_position == focused_tab) else {
             return;
         };
         let len = self.rows.len() as isize;
         let target = (here as isize + delta).rem_euclid(len) as usize;
-        let target = if delta > 0 && self.rows[target].session != self.rows[here].session {
-            // Entering another session: land on its first tab.
-            self.rows.iter().position(|r| r.session == self.rows[target].session).unwrap_or(target)
+        let target = if delta > 0 && self.rows[target].project != self.rows[here].project {
+            // Entering another project: land on its first tab.
+            self.rows.iter().position(|r| r.project == self.rows[target].project).unwrap_or(target)
         } else {
             target
         };
         self.activate(target);
     }
 
-    /// Moves through the tabs of the session you're in, wrapping around.
+    /// Moves through the tabs of the project you're in, wrapping around.
     fn step_within(&mut self, focused_tab: usize, delta: isize) {
         let Some(here) = self.rows.iter().find(|r| r.tab_position == focused_tab) else { return };
-        let tabs: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].session == here.session).collect();
+        let tabs: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].project == here.project).collect();
         let Some(pos) = tabs.iter().position(|&i| self.rows[i].tab_position == focused_tab) else { return };
         let target = tabs[(pos as isize + delta).rem_euclid(tabs.len() as isize) as usize];
         self.activate(target);
     }
 
-    /// Goes to the session's `n`th tab, counting from 1.
+    /// Goes to the project's `n`th tab, counting from 1.
     fn goto(&mut self, n: usize) {
-        let Some(session) = logical::current(&self.current_tabs).map(str::to_string) else { return };
-        if let Some(i) = (0..self.rows.len()).filter(|&i| self.rows[i].session == session).nth(n.saturating_sub(1)) {
+        let Some(project) = logical::current(&self.current_tabs).map(str::to_string) else { return };
+        if let Some(i) = (0..self.rows.len()).filter(|&i| self.rows[i].project == project).nth(n.saturating_sub(1)) {
             self.activate(i);
         }
     }
@@ -695,7 +652,7 @@ impl Sidebar {
         run_command(&["sh", "-c", palette::SPECS_SCRIPT], ctx);
     }
 
-    /// Back to the session list, handing focus back to the terminal before any tab switch.
+    /// Back to the project list, handing focus back to the terminal before any tab switch.
     fn close_palette(&mut self) {
         self.view = View::List;
         focus_previous_pane();
@@ -705,19 +662,19 @@ impl Sidebar {
         let items = match self.palette.page {
             Page::Root => {
                 let mut items = vec![
-                    Item::new("New Session", "", true, Action::NewSession),
-                    Item::new("Switch Session", "", true, Action::ChangeSession),
-                    Item::new("Rename Session", "", true, Action::RenameSession),
+                    Item::new("New Project", "", true, Action::NewProject),
+                    Item::new("Switch Project", "", true, Action::ChangeProject),
+                    Item::new("Rename Project", "", true, Action::RenameProject),
                     Item::new("New Tab", "⌘T", false, Action::NewTab),
                     Item::new("Close Tab", "⌘W", false, Action::CloseTab),
                     Item::new("New Floating Pane", "⌘P", false, Action::NewFloatingPane),
-                    Item::new("Close Session", "", false, Action::CloseSession),
+                    Item::new("Close Project", "", false, Action::CloseProject),
                 ];
                 if !self.palette.query.is_empty() {
-                    items.extend(self.session_items());
+                    items.extend(self.project_items());
                     items.extend(self.rows.iter().map(|r| Item {
                         title: r.label.clone(),
-                        detail: r.session.clone(),
+                        detail: r.project.clone(),
                         hint: "tab".into(),
                         submenu: false,
                         action: Action::SwitchTab(r.tab_position),
@@ -725,14 +682,14 @@ impl Sidebar {
                 }
                 items
             }
-            Page::Sessions => self.session_items(),
-            Page::NewSession => {
-                let mut items = vec![Item::new("Blank new session", "", false, Action::BlankSession)];
+            Page::Projects => self.project_items(),
+            Page::NewProject => {
+                let mut items = vec![Item::new("Blank new project", "", false, Action::BlankProject)];
                 items.extend(
                     self.specs
                         .iter()
                         .enumerate()
-                        .map(|(i, spec)| Item::new(&spec.label, "", false, Action::StartSession(i))),
+                        .map(|(i, spec)| Item::new(&spec.label, "", false, Action::StartProject(i))),
                 );
                 items
             }
@@ -740,7 +697,7 @@ impl Sidebar {
         self.palette.filter(items)
     }
 
-    fn session_items(&self) -> Vec<Item> {
+    fn project_items(&self) -> Vec<Item> {
         let current = logical::current(&self.current_tabs);
         logical::groups(&self.current_tabs)
             .into_iter()
@@ -754,40 +711,40 @@ impl Sidebar {
                 title: name.clone(),
                 hint: String::new(),
                 submenu: false,
-                action: Action::SwitchSession(name),
+                action: Action::SwitchProject(name),
             })
             .collect()
     }
 
     fn run_palette(&mut self, action: Action) {
         match action {
-            Action::ChangeSession => return self.palette.open_page(Page::Sessions),
-            Action::NewSession => return self.palette.open_page(Page::NewSession),
-            Action::RenameSession => {
+            Action::ChangeProject => return self.palette.open_page(Page::Projects),
+            Action::NewProject => return self.palette.open_page(Page::NewProject),
+            Action::RenameProject => {
                 let current = logical::current(&self.current_tabs).unwrap_or_default().to_string();
-                return self.palette.open_prompt(Prompt::RenameSession, current);
+                return self.palette.open_prompt(Prompt::RenameProject, current);
             }
             _ => {}
         }
         self.close_palette();
         let active = self.current_tabs.iter().find(|t| t.active).map(|t| t.position);
         match action {
-            Action::CloseSession => {
-                if let Some(session) = logical::current(&self.current_tabs).map(str::to_string) {
-                    self.close_session(&session);
+            Action::CloseProject => {
+                if let Some(project) = logical::current(&self.current_tabs).map(str::to_string) {
+                    self.close_project(&project);
                 }
             }
-            Action::BlankSession => {
+            Action::BlankProject => {
                 logical::new_blank_tab(&logical::fresh_name(&self.current_tabs), None);
             }
-            Action::StartSession(i) => {
+            Action::StartProject(i) => {
                 if let Some(spec) = self.specs.get(i) {
-                    logical::open_session(&self.current_tabs, &spec.label, &spec.layout, &spec.cwd, &self.home);
+                    logical::open_project(&self.current_tabs, &spec.label, &spec.layout, &spec.cwd, &self.home);
                 }
             }
             Action::NewTab => {
-                let session = self.session_for_new_tab();
-                logical::new_blank_tab(&session, self.focused_cwd().as_deref());
+                let project = self.project_for_new_tab();
+                logical::new_blank_tab(&project, self.focused_cwd().as_deref());
             }
             // close_tab keeps the last tab from closing the window.
             Action::CloseTab => {
@@ -795,7 +752,7 @@ impl Sidebar {
                     self.close_tab(position);
                 }
             }
-            Action::SwitchSession(name) => {
+            Action::SwitchProject(name) => {
                 if logical::current(&self.current_tabs) != Some(name.as_str()) {
                     logical::switch_to(&self.current_tabs, &name);
                 }
@@ -805,17 +762,17 @@ impl Sidebar {
                 run_command(&["sh", "-c", NEW_FLOATING_SCRIPT, "sh", &session], BTreeMap::new());
             }
             Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
-            Action::ChangeSession | Action::NewSession | Action::RenameSession => {}
+            Action::ChangeProject | Action::NewProject | Action::RenameProject => {}
         }
     }
 
-    fn rename_session(&mut self) {
+    fn rename_project(&mut self) {
         let value = logical::clean(self.palette.query.trim());
         let Some(current) = logical::current(&self.current_tabs).map(str::to_string) else { return };
         if value.is_empty() || (value != current && logical::exists(&self.current_tabs, &value)) {
             return;
         }
-        for t in self.current_tabs.iter().filter(|t| logical::session_of(&t.name) == current) {
+        for t in self.current_tabs.iter().filter(|t| logical::project_of(&t.name) == current) {
             rename_tab_with_id(t.tab_id as u64, logical::full_name(&value, Some(t.tab_id)));
         }
         self.close_palette();
@@ -850,7 +807,7 @@ impl Sidebar {
             }
             Input::Submit => {
                 if self.palette.prompt.is_some() {
-                    self.rename_session();
+                    self.rename_project();
                 } else if let Some(item) = self.palette_items().get(self.palette.selected) {
                     let action = item.action.clone();
                     self.run_palette(action);
@@ -1064,8 +1021,8 @@ fn running_command(pane: &PaneInfo) -> Option<String> {
 
 /// Returns (program for the icon, label, detail).
 fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String, String) {
-    // The session prefix is shown as the box around the tab, not in its name.
-    // Prefixed tabs are named `{session}/{tab_id}`, which says nothing about what's in them.
+    // The project prefix is shown as the box around the tab, not in its name.
+    // Prefixed tabs are named `{project}/{tab_id}`, which says nothing about what's in them.
     let name = if logical::is_prefixed(&tab.name) { String::new() } else { tab.name.clone() };
     let pane = panes.and_then(|panes| {
         let candidates: Vec<&PaneInfo> = panes
@@ -1080,7 +1037,7 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String, S
     });
 
     let user_named_tab = !name.is_empty() && !name.starts_with("Tab #");
-    // opencode started from a shell in a background session: only its title says what it is.
+    // opencode started from a shell in a background project: only its title says what it is.
     if let Some(title) = pane.and_then(|p| p.title.trim().strip_prefix("OC | ")) {
         let detail = if user_named_tab && !name.eq_ignore_ascii_case(title) { name.clone() } else { String::new() };
         return ("opencode".to_string(), title.to_string(), detail);
@@ -1233,7 +1190,7 @@ fn render_item(row: &Row, under_cursor: bool, hovered: bool, border: &str, cols:
 
 fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, ticks: u32) -> String {
     let (glyph, chip_bg, chip_fg) = icon_for(&row.program);
-    let highlighted = row.is_current_session && row.is_active_tab;
+    let highlighted = row.is_current_project && row.is_active_tab;
     // Matches lazygit's darkstar selectedLineBgColor.
     let row_bg = if highlighted {
         "\u{1b}[48;2;0;43;54m"
@@ -1256,7 +1213,7 @@ fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, 
     let badge = if working { None } else { badge(row.status, ticks) };
 
     // " G  label detail   ✓  " — chip is 3 cells wide so the glyph lines up with the
-    // session name, then 1 gap, and the badge takes 3 cells on the right when present.
+    // project name, then 1 gap, and the badge takes 3 cells on the right when present.
     let used = 3 + 1 + if badge.is_some() { 3 } else { 0 } + if hovered { 2 } else { 0 };
     let avail = cols.saturating_sub(used + 1);
     let label = truncate(&row.label, avail);

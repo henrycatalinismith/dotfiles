@@ -1,31 +1,31 @@
-//! The command palette, drawn in place of the session list while it's open.
+//! The command palette, drawn in place of the project list while it's open.
 
 use zellij_tile::prelude::*;
 
 use crate::{truncate, RESET};
 
-/// Prints $HOME, then each session layout's name and contents, preceded by an ASCII
-/// record separator line. dashboard and sidebar are layouts but not sessions.
+/// Prints $HOME, then each project layout's name and contents, preceded by an ASCII
+/// record separator line. dashboard and sidebar are layouts but not projects.
 pub const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
 
 #[derive(Clone, PartialEq)]
 pub enum Action {
-    ChangeSession,
-    RenameSession,
-    NewSession,
-    BlankSession,
+    ChangeProject,
+    RenameProject,
+    NewProject,
+    BlankProject,
     NewTab,
     CloseTab,
     NewFloatingPane,
-    CloseSession,
-    SwitchSession(String),
+    CloseProject,
+    SwitchProject(String),
     SwitchTab(usize),
-    StartSession(usize),
+    StartProject(usize),
 }
 
-/// A session layout from ~/.config/zellij/layouts/*.kdl.
+/// A project layout from ~/.config/zellij/layouts/*.kdl.
 #[derive(Clone)]
-pub struct SessionSpec {
+pub struct ProjectSpec {
     pub label: String,
     pub cwd: String,
     pub layout: String,
@@ -50,13 +50,13 @@ impl Item {
 pub enum Page {
     #[default]
     Root,
-    Sessions,
-    NewSession,
+    Projects,
+    NewProject,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Prompt {
-    RenameSession,
+    RenameProject,
 }
 
 /// What a key press asks the sidebar to do; text editing is handled here.
@@ -203,9 +203,9 @@ impl Palette {
 
     pub fn title(&self) -> &'static str {
         match (self.prompt, self.page) {
-            (Some(Prompt::RenameSession), _) => "rename session",
-            (_, Page::Sessions) => "switch session",
-            (_, Page::NewSession) => "new session",
+            (Some(Prompt::RenameProject), _) => "rename project",
+            (_, Page::Projects) => "switch project",
+            (_, Page::NewProject) => "new project",
             _ => "command palette",
         }
     }
@@ -214,9 +214,9 @@ impl Palette {
     pub fn render(&mut self, items: &[Item], border: &str, rows: usize, cols: usize) -> Vec<String> {
         let inner = cols.saturating_sub(2);
         let placeholder = match (self.prompt, self.page) {
-            (Some(Prompt::RenameSession), _) => "New session name",
-            (_, Page::Sessions) => "Switch to session",
-            (_, Page::NewSession) => "Start session",
+            (Some(Prompt::RenameProject), _) => "New project name",
+            (_, Page::Projects) => "Switch to project",
+            (_, Page::NewProject) => "Start project",
             _ => "Search",
         };
         let icon = if self.prompt.is_some() { "\u{f040}" } else { "\u{f002}" };
@@ -321,7 +321,7 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i64> {
 
 /// Takes $HOME, then each layout's name, contents and first `cwd "…"` line, which is the
 /// layout-wide one.
-pub fn parse_specs(out: &str) -> (String, Vec<SessionSpec>) {
+pub fn parse_specs(out: &str) -> (String, Vec<ProjectSpec>) {
     let mut chunks = out.split("\u{1e}\n");
     let home = chunks.next().unwrap_or("").trim().to_string();
     let expand = |p: String| match p.strip_prefix('~') {
@@ -336,7 +336,7 @@ pub fn parse_specs(out: &str) -> (String, Vec<SessionSpec>) {
                 .map(str::trim)
                 .find(|l| l.starts_with("cwd "))
                 .and_then(|l| l.split('"').nth(1).map(str::to_string));
-            SessionSpec {
+            ProjectSpec {
                 label: label.trim().to_string(),
                 cwd: expand(cwd.unwrap_or_else(|| "~".into())),
                 layout: layout.to_string(),
