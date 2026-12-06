@@ -26,12 +26,14 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const TICK: f64 = 0.1;
 /// Blue, like the working spinner.
 const ACTIVE_FG: &str = "\u{1b}[38;5;75m";
+/// The view buttons, in the order they sit in the bottom row.
+const BUTTONS: [View; 3] = [View::List, View::Inbox, View::Palette];
 
-#[derive(Default, PartialEq)]
+#[derive(Default, PartialEq, Clone, Copy)]
 enum View {
     #[default]
     List,
-    /// One box listing the tabs that need you replaces the sessions.
+    /// The tabs that need you, from every session, replace the sessions.
     Inbox,
     Palette,
 }
@@ -39,7 +41,8 @@ enum View {
 enum Line {
     Header(String, bool, AttentionStatus),
     Item(usize),
-    Footer(bool),
+    /// The gap between one session's tabs and the next session's divider.
+    Gap,
 }
 
 #[derive(Default)]
@@ -68,11 +71,11 @@ struct Sidebar {
     /// Row under the mouse, which shows a close button.
     hovered: Option<usize>,
     cols: usize,
-    /// Pane height, whose last line holds the command palette button.
+    /// Pane height. The box's last lines hold a divider and the view buttons.
     height: usize,
-    palette_hovered: bool,
     view: View,
-    inbox_hovered: bool,
+    /// The view button under the mouse.
+    hovered_button: Option<View>,
     /// Rows in the inbox, most urgent first, and how far the box's contents are scrolled.
     inbox_rows: Vec<usize>,
     inbox_scroll: usize,
@@ -204,45 +207,52 @@ impl ZellijPlugin for Sidebar {
             return;
         }
         self.height = rows;
-        let rows = rows.saturating_sub(1);
         self.cols = cols;
-        let mut out = Vec::new();
-        if self.view == View::Palette {
-            let items = self.palette_items();
-            out = self.palette.render(&items, &self.frame_selected, rows, cols);
-        } else if self.view == View::Inbox {
-            self.ensure_inbox_cursor_visible(rows);
-            out = self.render_inbox(rows, cols);
-        } else {
-            self.ensure_cursor_visible(rows);
-            let frame = |_current: bool| &self.frame_unselected;
-            for line in self.lines.iter().skip(self.scroll).take(rows) {
-                out.push(match line {
-                    Line::Footer(current) => render_footer(frame(*current), cols),
-                    Line::Header(name, current, status) => {
-                        render_header(name, *current, *status, frame(*current), cols, self.ticks)
-                    }
-                    Line::Item(i) => {
-                        let row = &self.rows[*i];
-                        let under_cursor = self.focused && self.cursor == *i;
-                        let hovered = self.hovered == Some(*i);
-                        render_item(row, under_cursor, hovered, frame(row.is_current_session), cols, self.ticks)
-                    }
-                });
+        let border = if self.focused { self.frame_selected.clone() } else { self.frame_unselected.clone() };
+        let body = self.body_rows();
+        let inner = cols.saturating_sub(2);
+        let blank = format!("{border}│{RESET}{}{border}│{RESET}", " ".repeat(inner));
+        let (title, mut out) = match self.view {
+            View::Palette => {
+                let items = self.palette_items();
+                (Some(self.palette.title()), self.palette.render(&items, &border, body, cols))
             }
-        }
-        if self.height > 0 {
-            out.resize(rows, String::new());
-            let style = |hovered: bool| if hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
-            let palette_colour = if self.view == View::Palette { ACTIVE_FG } else { "" };
-            let palette = format!("{}{palette_colour}", style(self.palette_hovered));
-            let inbox_colour = if self.view == View::Inbox { ACTIVE_FG } else { "" };
-            let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
-            let inbox_glyph = if self.inbox_rows.is_empty() { "\u{f0687}" } else { "\u{f1272}" };
-            out.push(format!(
-                " {palette}\u{f0633}{RESET} {inbox}{inbox_glyph}{RESET}"
-            ));
-        }
+            View::Inbox => {
+                self.ensure_inbox_cursor_visible(body);
+                (Some("inbox"), self.render_inbox(&border, body, cols))
+            }
+            View::List => {
+                self.ensure_cursor_visible(body);
+                let out = self
+                    .lines
+                    .iter()
+                    .skip(self.scroll)
+                    .take(body)
+                    .map(|line| match line {
+                        Line::Header(name, current, status) => {
+                            render_header(name, *current, *status, &border, cols, self.ticks, '├', '┤')
+                        }
+                        Line::Item(i) => {
+                            let under_cursor = self.focused && self.cursor == *i;
+                            let hovered = self.hovered == Some(*i);
+                            render_item(&self.rows[*i], under_cursor, hovered, &border, cols, self.ticks)
+                        }
+                        Line::Gap => blank.clone(),
+                    })
+                    .collect();
+                (None, out)
+            }
+        };
+        out.resize(body, blank);
+        let top = match title {
+            Some(title) => render_header(title, true, AttentionStatus::Idle, &border, cols, 0, '╭', '╮'),
+            None => format!("{border}╭{}╮{RESET}", "─".repeat(inner)),
+        };
+        out.insert(0, top);
+        out.push(format!("{border}├{}┤{RESET}", "─".repeat(inner)));
+        out.push(self.render_buttons(&border, cols));
+        out.push(format!("{border}╰{}╯{RESET}", "─".repeat(inner)));
+        out.truncate(rows);
         print!("{}", out.join("\n"));
     }
 
@@ -466,6 +476,9 @@ impl Sidebar {
         let current = logical::current(&self.current_tabs).map(str::to_string);
         for (session, tabs) in logical::groups(&self.current_tabs) {
             let is_current = current.as_deref() == Some(session.as_str());
+            if !self.lines.is_empty() {
+                self.lines.push(Line::Gap);
+            }
             let header = self.lines.len();
             self.lines.push(Line::Header(session.clone(), is_current, AttentionStatus::Idle));
             let mut session_status = AttentionStatus::Idle;
@@ -492,7 +505,6 @@ impl Sidebar {
                     status,
                 });
             }
-            self.lines.push(Line::Footer(is_current));
             // The status badge only summarises sessions you can't see the tabs of at a glance.
             let status = if is_current { AttentionStatus::Idle } else { session_status };
             self.lines[header] = Line::Header(session, is_current, status);
@@ -522,11 +534,9 @@ impl Sidebar {
         };
     }
 
-    /// The inbox box fills `rows`; its contents scroll between the fixed top and bottom edges.
-    fn render_inbox(&self, rows: usize, cols: usize) -> Vec<String> {
-        let border = &self.frame_selected;
-        let body = rows.saturating_sub(2);
-        let mut out = vec![render_header("inbox", true, AttentionStatus::Idle, border, cols, self.ticks)];
+    /// The inbox's `body` visible rows, inside the sidebar's box.
+    fn render_inbox(&self, border: &str, body: usize, cols: usize) -> Vec<String> {
+        let mut out = Vec::new();
         if self.inbox_rows.is_empty() && body > 0 {
             let text = truncate("Nothing needs you", cols.saturating_sub(4));
             let pad = cols.saturating_sub(3 + text.chars().count());
@@ -540,26 +550,42 @@ impl Sidebar {
             let hovered = self.hovered == Some(i);
             out.push(render_item(&row, under_cursor, hovered, border, cols, self.ticks));
         }
-        let blank = format!("{border}│{RESET}{}{border}│{RESET}", " ".repeat(cols.saturating_sub(2)));
-        out.resize(rows.saturating_sub(1).max(1), blank);
-        if rows >= 2 {
-            out.push(render_footer(border, cols));
-        }
-        out.truncate(rows);
         out
     }
 
-    fn inbox_body(&self) -> usize {
-        self.height.saturating_sub(3)
+    /// One button per view, with the current view's lit.
+    fn render_buttons(&self, border: &str, cols: usize) -> String {
+        let buttons: String = BUTTONS
+            .iter()
+            .enumerate()
+            .map(|(n, view)| {
+                let glyph = match view {
+                    View::List => "\u{f03a}",
+                    View::Inbox if self.inbox_rows.is_empty() => "\u{f0687}",
+                    View::Inbox => "\u{f1272}",
+                    View::Palette => "\u{f0633}",
+                };
+                let weight = if self.hovered_button == Some(*view) { "\u{1b}[1m" } else { "\u{1b}[2m" };
+                let colour = if self.view == *view { ACTIVE_FG } else { "" };
+                let gap = if n == 0 { " " } else { "  " };
+                format!("{gap}{weight}{colour}{glyph}{RESET}")
+            })
+            .collect();
+        let pad = cols.saturating_sub(2 + BUTTONS.len() * 3 - 1);
+        format!("{border}│{RESET}{buttons}{}{border}│{RESET}", " ".repeat(pad))
+    }
+
+    /// Lines between the box's top edge and the divider above the buttons.
+    fn body_rows(&self) -> usize {
+        self.height.saturating_sub(4)
     }
 
     fn clamp_inbox_scroll(&mut self) {
-        let max = self.inbox_rows.len().saturating_sub(self.inbox_body());
+        let max = self.inbox_rows.len().saturating_sub(self.body_rows());
         self.inbox_scroll = self.inbox_scroll.min(max);
     }
 
-    fn ensure_inbox_cursor_visible(&mut self, rows: usize) {
-        let body = rows.saturating_sub(2);
+    fn ensure_inbox_cursor_visible(&mut self, body: usize) {
         self.clamp_inbox_scroll();
         let Some(pos) = self.inbox_rows.iter().position(|&i| i == self.cursor) else { return };
         if !self.focused {
@@ -628,8 +654,7 @@ impl Sidebar {
 
     fn clear_hover(&mut self) {
         self.hovered = None;
-        self.palette_hovered = false;
-        self.inbox_hovered = false;
+        self.hovered_button = None;
     }
 
     /// Whether this sidebar is in the tab you're looking at.
@@ -875,29 +900,40 @@ impl Sidebar {
         true
     }
 
-    fn is_palette_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && col < 2
-    }
-
-    fn is_inbox_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && (2..5).contains(&col)
-    }
-
-    fn item_at(&self, line: isize) -> Option<usize> {
-        if self.height > 0 && line >= self.height as isize - 1 {
+    /// The view button at a pane position. Glyphs sit at columns 2, 5 and 8.
+    fn button_at(&self, line: isize, col: usize) -> Option<View> {
+        if self.height < 4 || line != self.height as isize - 2 || col < 1 {
             return None;
         }
-        if self.view == View::Inbox {
-            // Line 0 is the box's top edge, and the line above the buttons its bottom edge.
-            if line < 1 || line as usize > self.inbox_body() {
-                return None;
-            }
-            return self.inbox_rows.get(self.inbox_scroll + line as usize - 1).copied();
+        BUTTONS.get((col - 1) / 3).copied()
+    }
+
+    /// Line 0 is the box's top edge; the body runs from line 1.
+    fn item_at(&self, line: isize) -> Option<usize> {
+        if line < 1 || line as usize > self.body_rows() {
+            return None;
         }
-        match self.lines.get(self.scroll + line.max(0) as usize) {
+        let offset = line as usize - 1;
+        if self.view == View::Inbox {
+            return self.inbox_rows.get(self.inbox_scroll + offset).copied();
+        }
+        match self.lines.get(self.scroll + offset) {
             Some(Line::Item(i)) => Some(*i),
             _ => None,
         }
+    }
+
+    fn show_view(&mut self, view: View) {
+        if view == View::Palette {
+            self.open_palette();
+            return;
+        }
+        if self.view == View::Palette {
+            self.close_palette();
+        }
+        self.view = view;
+        self.inbox_scroll = 0;
+        self.hovered = None;
     }
 
     fn close_row(&mut self, i: usize) {
@@ -907,36 +943,25 @@ impl Sidebar {
     }
 
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
-        let above_buttons = self.height > 0 && mouse_line(&mouse).is_some_and(|l| l < self.height as isize - 1);
-        if self.view == View::Palette && above_buttons {
+        let in_body = mouse_line(&mouse).is_some_and(|l| l <= self.body_rows() as isize);
+        if self.view == View::Palette && in_body {
             return self.palette_mouse(mouse);
         }
         match mouse {
             Mouse::Hover(line, col) => {
-                let palette = self.is_palette_button(line, col);
-                let inbox = self.is_inbox_button(line, col);
-                let over_button = palette || inbox;
-                let hovered = if over_button || self.view == View::Palette { None } else { self.item_at(line) };
-                let changed = hovered != self.hovered
-                    || palette != self.palette_hovered
-                    || inbox != self.inbox_hovered;
+                let button = self.button_at(line, col);
+                let hovered = if button.is_some() || self.view == View::Palette { None } else { self.item_at(line) };
+                let changed = hovered != self.hovered || button != self.hovered_button;
                 self.hovered = hovered;
-                self.palette_hovered = palette;
-                self.inbox_hovered = inbox;
+                self.hovered_button = button;
                 changed
             }
-            Mouse::LeftClick(line, col) if self.is_inbox_button(line, col) => {
-                self.view = if self.view == View::Inbox { View::List } else { View::Inbox };
-                self.inbox_scroll = 0;
-                self.hovered = None;
-                true
-            }
-            Mouse::LeftClick(line, col) if self.is_palette_button(line, col) => {
-                if self.view == View::Palette {
-                    self.close_palette();
-                } else {
-                    self.open_palette();
+            Mouse::LeftClick(line, col) if self.button_at(line, col).is_some() => {
+                let view = self.button_at(line, col).unwrap_or_default();
+                if view == self.view {
+                    return false;
                 }
+                self.show_view(view);
                 true
             }
             _ if self.view == View::Palette => false,
@@ -984,7 +1009,7 @@ impl Sidebar {
         let len = self.palette_items().len();
         match mouse {
             Mouse::Hover(line, _) => {
-                let changed = self.palette_hovered || self.inbox_hovered;
+                let changed = self.hovered_button.is_some();
                 self.clear_hover();
                 match self.palette.item_at(line, len) {
                     Some(index) if index != self.palette.selected => {
@@ -1173,18 +1198,21 @@ fn fg_escape(colour: PaletteColor) -> String {
     }
 }
 
-/// "╭ name ─────── ✓ ╮": the session name and badge sit in the top edge like a pane title.
-pub(crate) fn render_header(
+/// "├ name ─────── ✓ ┤": the name and badge sit in a horizontal edge like a pane title.
+#[allow(clippy::too_many_arguments)]
+fn render_header(
     name: &str,
     current: bool,
     status: AttentionStatus,
     border: &str,
     cols: usize,
     ticks: u32,
+    left: char,
+    right: char,
 ) -> String {
     let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
     let badge = badge(status, ticks);
-    // ╭ + space + name + space ... [space + badge + space] + ╮
+    // ├ + space + name + space ... [space + badge + space] + ┤
     let fixed = 4 + if badge.is_some() { 3 } else { 0 };
     let name = truncate(name, cols.saturating_sub(fixed + 1));
     let dashes = cols.saturating_sub(fixed + name.chars().count());
@@ -1193,13 +1221,9 @@ pub(crate) fn render_header(
         None => String::new(),
     };
     format!(
-        "{border}╭ {style}{name}{RESET}{border} {}{badge}╮{RESET}",
+        "{border}{left} {style}{name}{RESET}{border} {}{badge}{right}{RESET}",
         "─".repeat(dashes)
     )
-}
-
-fn render_footer(border: &str, cols: usize) -> String {
-    format!("{border}╰{}╯{RESET}", "─".repeat(cols.saturating_sub(2)))
 }
 
 fn render_item(row: &Row, under_cursor: bool, hovered: bool, border: &str, cols: usize, ticks: u32) -> String {

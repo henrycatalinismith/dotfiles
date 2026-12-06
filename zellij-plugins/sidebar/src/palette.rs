@@ -2,7 +2,7 @@
 
 use zellij_tile::prelude::*;
 
-use crate::{render_header, truncate, RESET};
+use crate::{truncate, RESET};
 
 /// Prints $HOME, then each session layout's name and contents, preceded by an ASCII
 /// record separator line. dashboard and sidebar are layouts but not sessions.
@@ -119,8 +119,8 @@ impl Palette {
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
 
-    /// Maps a pane line to an item index. Above the list are the box's top edge, the input
-    /// and the divider; below it the bottom edge.
+    /// Maps a pane line to an item index. Above the list are the sidebar box's top edge, the
+    /// input and the divider.
     pub fn item_at(&self, line: isize, len: usize) -> Option<usize> {
         if self.prompt.is_some() || line < 3 || line as usize >= 3 + self.list_rows {
             return None;
@@ -201,7 +201,16 @@ impl Palette {
         self.selected = 0;
     }
 
-    /// Draws the palette in a rounded box filling `rows`, in the `border` colour.
+    pub fn title(&self) -> &'static str {
+        match (self.prompt, self.page) {
+            (Some(Prompt::RenameSession), _) => "rename session",
+            (_, Page::Sessions) => "switch session",
+            (_, Page::NewSession) => "new session",
+            _ => "command palette",
+        }
+    }
+
+    /// Draws the palette's `rows` lines inside the sidebar's box, in the `border` colour.
     pub fn render(&mut self, items: &[Item], border: &str, rows: usize, cols: usize) -> Vec<String> {
         let inner = cols.saturating_sub(2);
         let placeholder = match (self.prompt, self.page) {
@@ -232,20 +241,13 @@ impl Palette {
             let pad = " ".repeat(inner.saturating_sub(len));
             format!("{border}│{RESET}{content}{RESET}{pad}{border}│{RESET}")
         };
-        let title = match (self.prompt, self.page) {
-            (Some(Prompt::RenameSession), _) => "rename session",
-            (_, Page::Sessions) => "switch session",
-            (_, Page::NewSession) => "new session",
-            _ => "command palette",
-        };
         let mut out = vec![
-            render_header(title, true, AttentionStatus::Idle, border, cols, 0),
             side(format!(" \u{1b}[38;5;245m{icon}  {input}"), 4 + input_len),
             format!("{border}├{}┤{RESET}", "─".repeat(inner)),
         ];
 
-        // Top edge, input and divider above; bottom edge below.
-        self.list_rows = rows.saturating_sub(4);
+        // The input and divider above.
+        self.list_rows = rows.saturating_sub(2);
         if self.prompt.is_some() {
             let hint = truncate("Enter to rename · Esc to go back", inner.saturating_sub(1));
             let len = 1 + hint.chars().count();
@@ -263,8 +265,6 @@ impl Palette {
                 out.push(side(" \u{1b}[38;5;243mNo matches".into(), 11));
             }
         }
-        out.resize(rows.saturating_sub(1).max(3), side(String::new(), 0));
-        out.push(format!("{border}╰{}╯{RESET}", "─".repeat(inner)));
         out.truncate(rows);
         out
     }
