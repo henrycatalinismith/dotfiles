@@ -75,7 +75,7 @@ struct Sidebar {
     tab_had_terminals: bool,
     /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab and ⌘W.
     navigator: bool,
-    /// Fills the dashboard tab with just the New Project page, beside the bonsai.
+    /// Fills the dashboard tab with just the New Session page, beside the bonsai.
     dashboard: bool,
     ticks: u32,
     /// Foreground escapes for the theme's selected and unselected pane frames.
@@ -920,12 +920,6 @@ impl Sidebar {
                     submenu: false,
                     action: Action::StartSession(i),
                 }));
-                // The dashboard is an empty session, so single projects can start it too.
-                if self.dashboard {
-                    items.extend(self.specs.iter().enumerate().map(|(i, spec)| {
-                        Item::new(&spec.label, "project", false, Action::StartProject(i))
-                    }));
-                }
                 items
             }
             Page::CustomSession => self
