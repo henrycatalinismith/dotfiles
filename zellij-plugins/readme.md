@@ -55,7 +55,8 @@ These are deliberate. Don't simplify them away.
   tab shows a spinner in place of its icon instead (project headers still
   show it as a badge). The tab you're looking at never shows "new output". Other
   projects' headers show their most urgent status; the current project's
-  header doesn't, since its tabs are visible.
+  header shows only the spinner, and only when working is its most urgent
+  status, since its tabs are visible.
 - **⌘W never closes the window.** Closing the tab you're on moves you to
   another tab in the same project, or to the next project after its last tab.
   Closing the very last tab swaps in the dashboard. The same applies when the

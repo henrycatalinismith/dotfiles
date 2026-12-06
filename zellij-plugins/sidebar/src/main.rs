@@ -466,8 +466,13 @@ impl Sidebar {
                     status,
                 });
             }
-            // The status badge only summarises projects you can't see the tabs of at a glance.
-            let status = if is_current { AttentionStatus::Idle } else { project_status };
+            // In the current project only the working spinner shows; the other badges are
+            // already visible on the tabs themselves.
+            let status = match project_status {
+                AttentionStatus::Working => AttentionStatus::Working,
+                _ if is_current => AttentionStatus::Idle,
+                s => s,
+            };
             self.lines[header] = Line::Header(project, is_current, status);
         }
 
