@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use zellij_tile::prelude::*;
-use zellij_tile::prelude::actions::Action;
+
+#[path = "../../shared/logical.rs"]
+mod logical;
 
 const RESET: &str = "\u{1b}[0m";
 
@@ -19,8 +21,6 @@ struct Row {
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TICK: f64 = 0.1;
-/// Sessions are polled every this many ticks.
-const POLL_EVERY: u32 = 10;
 /// Blue, like the working spinner.
 const ACTIVE_FG: &str = "\u{1b}[38;5;75m";
 
@@ -32,7 +32,6 @@ enum Line {
 
 #[derive(Default)]
 struct Sidebar {
-    sessions: Vec<SessionInfo>,
     current_tabs: Vec<TabInfo>,
     current_panes: PaneManifest,
     rows: Vec<Row>,
@@ -52,6 +51,8 @@ struct Sidebar {
     frame_unselected: String,
     /// Session whose visit the navigator has logged for the dashboard.
     recorded: Option<String>,
+    /// The last session you were in, which unnamed new tabs join.
+    last_session: Option<String>,
     /// Row under the mouse, which shows a close button.
     hovered: Option<usize>,
     cols: usize,
@@ -59,24 +60,13 @@ struct Sidebar {
     height: usize,
     palette_hovered: bool,
     floating_hovered: bool,
-    lock_hovered: bool,
-    locked: bool,
     /// While on, one box listing the tabs that need you replaces the sessions.
     inbox: bool,
     inbox_hovered: bool,
     /// Rows in the inbox, most urgent first, and how far the box's contents are scrolled.
     inbox_rows: Vec<usize>,
     inbox_scroll: usize,
-    /// While in a mode other than Normal or Locked, its name and hotkeys replace the list.
-    hotkeys: Option<(InputMode, Vec<(String, String)>)>,
 }
-/// Closes a tab in another session. Zellij.app's environment may not have Homebrew on PATH.
-const CLOSE_TAB_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action close-tab-by-id "$2""#;
-/// Gives the client time to switch away before the session goes, then tells the
-/// sidebars in the session it switched to. Zellij.app's environment may not have
-/// Homebrew on PATH.
-const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.2; zellij delete-session --force "$1"
-zellij -s "$2" pipe --name sessions-changed -- x </dev/null"#;
 /// Same as the Super Shift p bind. Zellij.app's environment may not have Homebrew on PATH.
 const OPEN_PALETTE_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action launch-or-focus-plugin --floating --move-to-focused-tab file:~/.config/zellij/plugins/palette.wasm"#;
 /// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
@@ -110,7 +100,6 @@ impl ZellijPlugin for Sidebar {
             PermissionType::RunCommands,
         ]);
         subscribe(&[
-            EventType::SessionUpdate,
             EventType::TabUpdate,
             EventType::PaneUpdate,
             EventType::Key,
@@ -130,17 +119,12 @@ impl ZellijPlugin for Sidebar {
                 } else {
                     set_selectable(true);
                 }
-                self.refresh_sessions();
                 set_timeout(TICK);
                 true
             }
             Event::Timer(_) => {
                 set_timeout(TICK);
                 self.ticks = self.ticks.wrapping_add(1);
-                if self.ticks % POLL_EVERY == 0 {
-                    self.refresh_sessions();
-                    return true;
-                }
                 self.rows.iter().any(|r| r.status == AttentionStatus::Working)
             }
             Event::ModeUpdate(mode) => {
@@ -150,26 +134,8 @@ impl ZellijPlugin for Sidebar {
                 let restyled = selected != self.frame_selected || unselected != self.frame_unselected;
                 self.frame_selected = selected;
                 self.frame_unselected = unselected;
-                let hotkeys = mode_hotkeys(&mode);
-                let rehinted = hotkeys != self.hotkeys;
-                self.hotkeys = hotkeys;
-                let locked = mode.mode == InputMode::Locked;
-                let relocked = locked != self.locked;
-                self.locked = locked;
-                if mode.session_name != self.session_name {
-                    self.session_name = mode.session_name;
-                    self.rebuild();
-                    return true;
-                }
-                restyled || rehinted || relocked
-            }
-            Event::SessionUpdate(sessions, _resurrectable) => {
-                // Zellij 0.46 only pushes the current session here unprompted;
-                // keep peers from the last explicit poll.
-                self.merge_sessions(sessions);
-                self.rebuild();
-                self.record_visit();
-                true
+                self.session_name = mode.session_name;
+                restyled
             }
             Event::TabUpdate(tabs) => {
                 // Zellij sends no mouse-leave event, so a tab switch from the keyboard would
@@ -179,7 +145,9 @@ impl ZellijPlugin for Sidebar {
                     self.clear_hover();
                 }
                 self.current_tabs = tabs;
+                self.claim_new_tabs();
                 self.rebuild();
+                self.record_visit();
                 true
             }
             Event::PaneUpdate(panes) => {
@@ -202,9 +170,8 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
-        // Zellij.app reloads every plugin on each session switch, and the (cached) permission
-        // grant lands tens of ms after the first renders. Session data arrives sooner, so draw
-        // as soon as there's something to show.
+        // The (cached) permission grant lands tens of ms after the first renders. Tab data
+        // arrives sooner, so draw as soon as there's something to show.
         // Sidebars in background tabs only get their ModeUpdate once their tab is first
         // focused. Until then the frame colours are unset and every session's box would be
         // drawn in the default foreground, which looks like the selected frame.
@@ -212,10 +179,6 @@ impl ZellijPlugin for Sidebar {
             return;
         }
         self.height = rows;
-        if let Some((mode, hotkeys)) = &self.hotkeys {
-            print!("{}", render_hotkeys(*mode, hotkeys, &self.frame_selected, rows, cols));
-            return;
-        }
         let rows = rows.saturating_sub(1);
         self.cols = cols;
         let mut out = Vec::new();
@@ -244,29 +207,17 @@ impl ZellijPlugin for Sidebar {
             out.resize(rows, String::new());
             let style = |hovered: bool| if hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
             let (palette, floating) = (style(self.palette_hovered), style(self.floating_hovered));
-            let (lock_glyph, lock_colour) =
-                if self.locked { ("\u{f023}", "\u{1b}[38;5;203m") } else { ("\u{f09c}", "") };
-            let lock = format!("{}{lock_colour}", style(self.lock_hovered));
             let inbox_colour = if self.inbox { ACTIVE_FG } else { "" };
             let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
             let inbox_glyph = if self.inbox_rows.is_empty() { "\u{f0687}" } else { "\u{f1272}" };
             out.push(format!(
-                " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET} {inbox}{inbox_glyph}{RESET}"
+                " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {inbox}{inbox_glyph}{RESET}"
             ));
         }
         print!("{}", out.join("\n"));
     }
 
     fn pipe(&mut self, msg: PipeMessage) -> bool {
-        // Sent by KILL_SCRIPT once the closed session is gone, so it doesn't linger here
-        // until the next poll.
-        if msg.name == "sessions-changed" {
-            if let PipeSource::Cli(id) = &msg.source {
-                unblock_cli_pipe_input(id);
-            }
-            self.refresh_sessions();
-            return !self.navigator;
-        }
         // Only the single navigator instance acts. With one instance per tab, each would
         // react in turn as the previous one switched tabs, skipping ahead.
         if !self.navigator {
@@ -287,7 +238,30 @@ impl ZellijPlugin for Sidebar {
             "prev" => self.step(focused_tab, -1),
             "close-tab" => self.close_tab(focused_tab),
             "close-pane" => self.close_pane(focused_tab),
-            _ => {}
+            "close-session" => {
+                if let Some(session) = logical::current(&self.current_tabs).map(str::to_string) {
+                    self.close_session(&session);
+                }
+            }
+            "tab-next" => self.step_within(focused_tab, 1),
+            "tab-prev" => self.step_within(focused_tab, -1),
+            "new-tab" => {
+                let session = self.session_for_new_tab();
+                logical::new_blank_tab(&session, self.focused_cwd().as_deref());
+            }
+            "new-opencode" => {
+                let session = self.session_for_new_tab();
+                logical::new_opencode_tab(&session, self.focused_cwd().as_deref());
+            }
+            "new-session" => {
+                let session = logical::fresh_name(&self.current_tabs);
+                logical::new_blank_tab(&session, None);
+            }
+            name => {
+                if let Some(n) = name.strip_prefix("goto-").and_then(|n| n.parse::<usize>().ok()) {
+                    self.goto(n);
+                }
+            }
         }
         false
     }
@@ -332,66 +306,115 @@ impl Sidebar {
         }
     }
 
-    /// Closes a tab without letting the last one take the whole window with it:
-    /// the last tab of a session moves you to the next session and kills this one,
-    /// and the last tab of the only session is swapped for a fresh tab.
+    /// Closes a tab without letting the last one take the whole window with it. If you're
+    /// looking at it, you move to another tab in its session, or to the next session after
+    /// its last tab. The last tab of all is swapped for the dashboard.
     fn close_tab(&mut self, tab_position: usize) {
-        let tab_id = self
-            .current_tabs
-            .iter()
-            .find(|t| t.position == tab_position)
-            .map(|t| t.tab_id as u64);
-        let close = || match tab_id {
-            Some(id) => close_tab_with_id(id),
-            None => close_tab_with_index(tab_position),
+        let Some(i) = self.rows.iter().position(|r| r.tab_position == tab_position) else {
+            return close_tab_with_index(tab_position);
         };
-        if self.current_tabs.len() > 1 {
-            return close();
-        }
-        // The headless navigator never gets a ModeUpdate, so fall back to the session list.
-        let current = self
-            .session_name
-            .clone()
-            .or_else(|| self.rows.iter().find(|r| r.is_current_session).map(|r| r.session.clone()));
-        let Some(current) = current else { return close() };
-        let mut names: Vec<&str> = Vec::new();
-        for r in &self.rows {
-            if names.last() != Some(&r.session.as_str()) {
-                names.push(&r.session);
+        let row = self.rows[i].clone();
+        if row.is_active_tab || self.rows.len() == 1 {
+            let sibling = self.rows[i + 1..]
+                .iter()
+                .chain(self.rows[..i].iter().rev())
+                .find(|r| r.session == row.session);
+            match sibling.or_else(|| self.next_session_first_row(&row.session)) {
+                Some(next) => switch_tab_to(next.tab_position as u32 + 1),
+                None => {
+                    new_tabs_with_layout(DASHBOARD_TAB);
+                }
             }
         }
-        let here = names.iter().position(|n| *n == current);
-        let next = here.and_then(|i| {
-            (1..names.len()).map(|d| names[(i + d) % names.len()]).find(|n| *n != current)
-        });
-        match next {
-            Some(next) => {
-                switch_session(Some(next));
-                // Timers stop once no client is watching this session, so kill it from the host.
-                // delete-session also clears it from the resurrectable list.
-                run_command(&["sh", "-c", KILL_SCRIPT, "sh", &current, next], BTreeMap::new());
+        close_tab_with_id(row.tab_id as u64);
+    }
+
+    /// Closes every tab in a session, moving you to the next session first if you're in it.
+    fn close_session(&mut self, session: &str) {
+        let tabs: Vec<&Row> = self.rows.iter().filter(|r| r.session == session).collect();
+        if tabs.iter().any(|r| r.is_active_tab) {
+            match self.next_session_first_row(session) {
+                Some(next) => switch_tab_to(next.tab_position as u32 + 1),
+                None => {
+                    new_tabs_with_layout(DASHBOARD_TAB);
+                }
             }
-            None => {
-                new_tabs_with_layout(DASHBOARD_TAB);
-                close();
+        }
+        for r in tabs {
+            close_tab_with_id(r.tab_id as u64);
+        }
+    }
+
+    /// The first tab of the session after this one in sidebar order, wrapping around.
+    fn next_session_first_row(&self, session: &str) -> Option<&Row> {
+        let start = self.rows.iter().rposition(|r| r.session == session)?;
+        let len = self.rows.len();
+        let next = (1..len).map(|d| &self.rows[(start + d) % len]).find(|r| r.session != session)?;
+        self.rows.iter().find(|r| r.session == next.session)
+    }
+
+    /// Keeps every tab named `{session}/{tab_id}`. Tabs Zellij named itself (from
+    /// `zellij action new-tab`, say) join the last session you were in, or a new one.
+    fn claim_new_tabs(&mut self) {
+        if !self.navigator || !self.permitted {
+            return;
+        }
+        if let Some(t) = self.current_tabs.iter().find(|t| t.active && logical::is_prefixed(&t.name)) {
+            self.last_session = Some(logical::session_of(&t.name).to_string());
+        }
+        let mut fresh = None;
+        for t in &self.current_tabs {
+            let session = if logical::is_default_name(&t.name) {
+                match &self.last_session {
+                    Some(s) => s.clone(),
+                    None => fresh.get_or_insert_with(|| logical::fresh_name(&self.current_tabs)).clone(),
+                }
+            } else if logical::is_prefixed(&t.name) {
+                logical::session_of(&t.name).to_string()
+            } else {
+                continue;
+            };
+            let name = logical::full_name(&session, Some(t.tab_id));
+            if t.name != name {
+                rename_tab_with_id(t.tab_id as u64, name);
             }
         }
     }
 
-    /// Logs this session for the dashboard's recent list, once per load. Zellij.app reloads
-    /// plugins on every session switch, so that's once per visit. Sessions holding only
+    /// The session ⌘T adds to: the one you're in, or a new one from the dashboard.
+    fn session_for_new_tab(&self) -> String {
+        match self.current_tabs.iter().find(|t| t.active) {
+            Some(t) if logical::is_prefixed(&t.name) => logical::session_of(&t.name).to_string(),
+            _ => logical::fresh_name(&self.current_tabs),
+        }
+    }
+
+    /// The working directory of the focused terminal in the tab you're looking at.
+    fn focused_cwd(&self) -> Option<String> {
+        let position = self.current_tabs.iter().find(|t| t.active)?.position;
+        let panes = self.current_panes.panes.get(&position)?;
+        let mut terminals = panes.iter().filter(|p| !p.is_plugin);
+        let pane = terminals.clone().find(|p| p.is_focused).or_else(|| terminals.next())?;
+        get_pane_cwd(PaneId::Terminal(pane.id)).ok().map(|c| c.display().to_string())
+    }
+
+    /// Logs each visit to a session for the dashboard's recent list. Sessions holding only
     /// the dashboard have no terminals and aren't logged.
     fn record_visit(&mut self) {
         if !self.navigator || !self.permitted {
             return;
         }
-        let Some(name) = self.sessions.iter().find(|s| s.is_current_session).map(|s| s.name.clone()) else {
+        let Some(name) = logical::current(&self.current_tabs).map(str::to_string) else {
             return;
         };
         if self.recorded.as_ref() == Some(&name) {
             return;
         }
-        let mut terminals = self.current_panes.panes.values().flatten().filter(|p| !p.is_plugin && !p.is_floating);
+        let Some(position) = self.current_tabs.iter().find(|t| t.active).map(|t| t.position) else {
+            return;
+        };
+        let Some(panes) = self.current_panes.panes.get(&position) else { return };
+        let mut terminals = panes.iter().filter(|p| !p.is_plugin && !p.is_floating);
         let Some(pane) = terminals.clone().find(|p| p.is_focused).or_else(|| terminals.next()) else {
             return;
         };
@@ -401,55 +424,20 @@ impl Sidebar {
         self.recorded = Some(name);
     }
 
-    fn refresh_sessions(&mut self) {
-        if let Ok(snapshot) = get_session_list() {
-            self.sessions = snapshot.live_sessions;
-            self.rebuild();
-        }
-    }
-
-    fn merge_sessions(&mut self, incoming: Vec<SessionInfo>) {
-        for s in incoming {
-            match self.sessions.iter_mut().find(|e| e.name == s.name) {
-                Some(existing) => *existing = s,
-                None => self.sessions.push(s),
-            }
-        }
-    }
-
     fn rebuild(&mut self) {
-        let mut sessions = self.sessions.clone();
-        if let Some(current) = &self.session_name {
-            for s in sessions.iter_mut() {
-                s.is_current_session = &s.name == current;
-            }
-        }
-        // creation_time is the session's age, so largest first puts the oldest at the top.
-        sessions.sort_by_key(|s| std::cmp::Reverse(s.creation_time));
-
-        // Prefer the fresher TabUpdate/PaneUpdate data for the session we are in.
-        for s in sessions.iter_mut().filter(|s| s.is_current_session) {
-            if !self.current_tabs.is_empty() {
-                s.tabs = self.current_tabs.clone();
-            }
-            if !self.current_panes.panes.is_empty() {
-                s.panes = self.current_panes.clone();
-            }
-        }
-
-        let previous = self.rows.get(self.cursor).map(|r| (r.session.clone(), r.tab_position));
+        let previous = self.rows.get(self.cursor).map(|r| r.tab_id);
         self.rows.clear();
         self.lines.clear();
-        for s in &sessions {
+        let current = logical::current(&self.current_tabs).map(str::to_string);
+        for (session, tabs) in logical::groups(&self.current_tabs) {
+            let is_current = current.as_deref() == Some(session.as_str());
             let header = self.lines.len();
-            self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle));
+            self.lines.push(Line::Header(session.clone(), is_current, AttentionStatus::Idle));
             let mut session_status = AttentionStatus::Idle;
-            let mut tabs = s.tabs.clone();
-            tabs.sort_by_key(|t| t.position);
             for t in tabs {
-                let tab_panes = s.panes.panes.get(&t.position);
-                let (program, label, detail) = tab_label(&t, tab_panes, s.is_current_session);
-                let status = match tab_status(&t, tab_panes) {
+                let tab_panes = self.current_panes.panes.get(&t.position);
+                let (program, label, detail) = tab_label(t, tab_panes);
+                let status = match tab_status(t, tab_panes) {
                     // lazygit redraws in the background (auto-refresh, losing focus), which
                     // isn't output worth flagging.
                     AttentionStatus::NewOutput if program == "lazygit" => AttentionStatus::Idle,
@@ -458,21 +446,21 @@ impl Sidebar {
                 session_status = session_status.max(status);
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
-                    session: s.name.clone(),
+                    session: session.clone(),
                     tab_position: t.position,
                     tab_id: t.tab_id,
                     program,
                     label,
                     detail,
-                    is_current_session: s.is_current_session,
+                    is_current_session: is_current,
                     is_active_tab: t.active,
                     status,
                 });
             }
-            self.lines.push(Line::Footer(s.is_current_session));
+            self.lines.push(Line::Footer(is_current));
             // The status badge only summarises sessions you can't see the tabs of at a glance.
-            let status = if s.is_current_session { AttentionStatus::Idle } else { session_status };
-            self.lines[header] = Line::Header(s.name.clone(), s.is_current_session, status);
+            let status = if is_current { AttentionStatus::Idle } else { session_status };
+            self.lines[header] = Line::Header(session, is_current, status);
         }
 
         let rank = |r: &Row| match r.status {
@@ -488,9 +476,7 @@ impl Sidebar {
             .collect();
         self.inbox_rows.sort_by_key(|&i| rank(&self.rows[i]));
 
-        let keep = previous.and_then(|p| {
-            self.rows.iter().position(|r| (r.session.clone(), r.tab_position) == p)
-        });
+        let keep = previous.and_then(|p| self.rows.iter().position(|r| r.tab_id == p));
         self.cursor = match keep {
             Some(i) if self.focused => i,
             _ => self
@@ -568,11 +554,7 @@ impl Sidebar {
 
     /// Walks the sidebar order, so the last tab of one session leads into the next session.
     fn step(&mut self, focused_tab: usize, delta: isize) {
-        let Some(here) = self
-            .rows
-            .iter()
-            .position(|r| r.is_current_session && r.tab_position == focused_tab)
-        else {
+        let Some(here) = self.rows.iter().position(|r| r.tab_position == focused_tab) else {
             return;
         };
         let len = self.rows.len() as isize;
@@ -586,12 +568,26 @@ impl Sidebar {
         self.activate(target);
     }
 
+    /// Moves through the tabs of the session you're in, wrapping around.
+    fn step_within(&mut self, focused_tab: usize, delta: isize) {
+        let Some(here) = self.rows.iter().find(|r| r.tab_position == focused_tab) else { return };
+        let tabs: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].session == here.session).collect();
+        let Some(pos) = tabs.iter().position(|&i| self.rows[i].tab_position == focused_tab) else { return };
+        let target = tabs[(pos as isize + delta).rem_euclid(tabs.len() as isize) as usize];
+        self.activate(target);
+    }
+
+    /// Goes to the session's `n`th tab, counting from 1.
+    fn goto(&mut self, n: usize) {
+        let Some(session) = logical::current(&self.current_tabs).map(str::to_string) else { return };
+        if let Some(i) = (0..self.rows.len()).filter(|&i| self.rows[i].session == session).nth(n.saturating_sub(1)) {
+            self.activate(i);
+        }
+    }
+
     fn activate(&self, i: usize) {
-        let Some(row) = self.rows.get(i) else { return };
-        if row.is_current_session {
+        if let Some(row) = self.rows.get(i) {
             switch_tab_to(row.tab_position as u32 + 1);
-        } else {
-            switch_session_with_focus(&row.session, Some(row.tab_position), None);
         }
     }
 
@@ -599,7 +595,6 @@ impl Sidebar {
         self.hovered = None;
         self.palette_hovered = false;
         self.floating_hovered = false;
-        self.lock_hovered = false;
         self.inbox_hovered = false;
     }
 
@@ -634,21 +629,13 @@ impl Sidebar {
             }
             BareKey::Esc => focus_previous_pane(),
             BareKey::Char('x') => {
-                if let Some(row) = self.rows.get(self.cursor) {
-                    if row.is_current_session {
-                        close_tab_with_index(row.tab_position);
-                    } else {
-                        let _ = kill_sessions(&[row.session.clone()]);
-                    }
+                if let Some(position) = self.rows.get(self.cursor).map(|r| r.tab_position) {
+                    self.close_tab(position);
                 }
             }
             _ => return false,
         }
         true
-    }
-
-    fn is_lock_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && (4..7).contains(&col)
     }
 
     fn is_palette_button(&self, line: isize, col: usize) -> bool {
@@ -660,7 +647,7 @@ impl Sidebar {
     }
 
     fn is_inbox_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && (6..9).contains(&col)
+        self.height > 0 && line == self.height as isize - 1 && (4..7).contains(&col)
     }
 
     fn item_at(&self, line: isize) -> Option<usize> {
@@ -681,35 +668,25 @@ impl Sidebar {
     }
 
     fn close_row(&mut self, i: usize) {
-        let Some(row) = self.rows.get(i).cloned() else { return };
-        if row.is_current_session {
-            self.close_tab(row.tab_position);
-        } else {
-            let id = row.tab_id.to_string();
-            run_command(&["sh", "-c", CLOSE_TAB_SCRIPT, "sh", &row.session, &id], BTreeMap::new());
+        if let Some(position) = self.rows.get(i).map(|r| r.tab_position) {
+            self.close_tab(position);
         }
     }
 
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
-        if self.hotkeys.is_some() {
-            return false;
-        }
         match mouse {
             Mouse::Hover(line, col) => {
                 let palette = self.is_palette_button(line, col);
                 let floating = self.is_floating_button(line, col);
-                let lock = self.is_lock_button(line, col);
                 let inbox = self.is_inbox_button(line, col);
-                let hovered = if palette || floating || lock || inbox { None } else { self.item_at(line) };
+                let hovered = if palette || floating || inbox { None } else { self.item_at(line) };
                 let changed = hovered != self.hovered
                     || palette != self.palette_hovered
                     || floating != self.floating_hovered
-                    || lock != self.lock_hovered
                     || inbox != self.inbox_hovered;
                 self.hovered = hovered;
                 self.palette_hovered = palette;
                 self.floating_hovered = floating;
-                self.lock_hovered = lock;
                 self.inbox_hovered = inbox;
                 changed
             }
@@ -717,11 +694,6 @@ impl Sidebar {
                 self.inbox = !self.inbox;
                 self.inbox_scroll = 0;
                 self.hovered = None;
-                true
-            }
-            Mouse::LeftClick(line, col) if self.is_lock_button(line, col) => {
-                let mode = if self.locked { InputMode::Normal } else { InputMode::Locked };
-                switch_to_input_mode(&mode);
                 true
             }
             Mouse::LeftClick(line, col) if self.is_floating_button(line, col) => {
@@ -778,10 +750,7 @@ impl Sidebar {
 /// Rex labels a tab by what's running in it rather than by the tab name.
 /// The pane's foreground process, for programs like lazygit that never set a pane title.
 /// Shells are skipped so their more informative titles still win.
-fn running_command(pane: &PaneInfo, current_session: bool) -> Option<String> {
-    if !current_session {
-        return None;
-    }
+fn running_command(pane: &PaneInfo) -> Option<String> {
     let args = get_pane_running_command(PaneId::Terminal(pane.id)).ok()?;
     let first = args.first()?;
     let program = first.rsplit('/').next().unwrap_or(first).trim_start_matches('-');
@@ -793,7 +762,10 @@ fn running_command(pane: &PaneInfo, current_session: bool) -> Option<String> {
 }
 
 /// Returns (program for the icon, label, detail).
-fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool) -> (String, String, String) {
+fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String, String) {
+    // The session prefix is shown as the box around the tab, not in its name.
+    // Prefixed tabs are named `{session}/{tab_id}`, which says nothing about what's in them.
+    let name = if logical::is_prefixed(&tab.name) { String::new() } else { tab.name.clone() };
     let pane = panes.and_then(|panes| {
         let candidates: Vec<&PaneInfo> = panes
             .iter()
@@ -806,19 +778,19 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool
             .copied()
     });
 
-    let user_named_tab = !tab.name.starts_with("Tab #");
+    let user_named_tab = !name.is_empty() && !name.starts_with("Tab #");
     // opencode started from a shell in a background session: only its title says what it is.
     if let Some(title) = pane.and_then(|p| p.title.trim().strip_prefix("OC | ")) {
-        let detail = if user_named_tab && !tab.name.eq_ignore_ascii_case(title) { tab.name.clone() } else { String::new() };
+        let detail = if user_named_tab && !name.eq_ignore_ascii_case(title) { name.clone() } else { String::new() };
         return ("opencode".to_string(), title.to_string(), detail);
     }
     let command = pane.and_then(|p| {
-        running_command(p, current_session).or_else(|| p.terminal_command.clone().filter(|c| !c.is_empty()))
+        running_command(p).or_else(|| p.terminal_command.clone().filter(|c| !c.is_empty()))
     });
     let source = match (pane, &command) {
         (_, Some(c)) => c.clone(),
         (Some(p), None) => p.title.clone(),
-        (None, None) => tab.name.clone(),
+        (None, None) => name.clone(),
     };
     let source = source.trim();
     let (first, rest) = source.split_once(char::is_whitespace).unwrap_or((source, ""));
@@ -826,7 +798,7 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool
     let program = first.rsplit('/').next().unwrap_or(first).to_string();
 
     if program.is_empty() || program.starts_with("Pane #") {
-        return (String::new(), tab.name.clone(), String::new());
+        return (String::new(), name.clone(), String::new());
     }
     // A title the program set itself (e.g. opencode's session name) replaces the program name.
     let title = pane
@@ -837,8 +809,8 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>, current_session: bool
         })
         .filter(|t| program_title(t, source, &program));
     let label = title.map(str::to_string).unwrap_or_else(|| program.clone());
-    let detail = if user_named_tab && !tab.name.eq_ignore_ascii_case(&label) && !tab.name.eq_ignore_ascii_case(&program) {
-        tab.name.clone()
+    let detail = if user_named_tab && !name.eq_ignore_ascii_case(&label) && !name.eq_ignore_ascii_case(&program) {
+        name.clone()
     } else if title.is_some() {
         String::new()
     } else {
@@ -926,112 +898,6 @@ fn fg_escape(colour: PaletteColor) -> String {
 }
 
 /// "╭ name ─────── ✓ ╮": the session name and badge sit in the top edge like a pane title.
-/// The current mode's hotkeys as (keys, label), leaving out bindings shared with Normal
-/// mode and plain mode switches.
-fn mode_hotkeys(mode: &ModeInfo) -> Option<(InputMode, Vec<(String, String)>)> {
-    if matches!(mode.mode, InputMode::Normal | InputMode::Locked) {
-        return None;
-    }
-    let binds_for = |m: InputMode| mode.keybinds.iter().find(|(k, _)| *k == m).map(|(_, b)| b);
-    let normal = binds_for(InputMode::Normal);
-    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
-    for (key, actions) in binds_for(mode.mode).into_iter().flatten() {
-        if normal.is_some_and(|n| n.iter().any(|(k, a)| k == key && a == actions)) {
-            continue;
-        }
-        let Some(label) = actions_label(actions) else { continue };
-        let key = key.to_string();
-        match grouped.iter_mut().find(|(l, _)| *l == label) {
-            Some((_, keys)) => keys.push(key),
-            None => grouped.push((label, vec![key])),
-        }
-    }
-    grouped.sort_by(|a, b| a.0.cmp(&b.0));
-    let hotkeys = grouped
-        .into_iter()
-        .map(|(label, mut keys)| {
-            keys.sort_by_key(|k| (k.chars().count(), k.clone()));
-            (keys.join("/"), label)
-        })
-        .collect();
-    Some((mode.mode, hotkeys))
-}
-
-fn actions_label(actions: &[Action]) -> Option<String> {
-    let dir = |d: &Direction| format!("{d:?}").to_lowercase();
-    let opt_dir = |d: &Option<Direction>| d.as_ref().map(|d| format!(" {}", dir(d))).unwrap_or_default();
-    let action = actions.iter().find(|a| !matches!(a, Action::SwitchToMode { .. }));
-    let Some(action) = action else {
-        return None;
-    };
-    Some(match action {
-        Action::Resize { resize, direction } => {
-            let verb = if matches!(resize, Resize::Increase) { "Grow" } else { "Shrink" };
-            format!("{verb}{}", opt_dir(direction))
-        }
-        Action::MoveFocus { direction } | Action::MoveFocusOrTab { direction } => format!("Focus {}", dir(direction)),
-        Action::MovePane { direction } => format!("Move pane{}", opt_dir(direction)),
-        Action::MoveTab { direction } => format!("Move tab {}", dir(direction)),
-        Action::NewPane { direction, .. } => format!("New pane{}", opt_dir(direction)),
-        Action::GoToTab { index } => format!("Tab {index}"),
-        Action::GoToNextTab => "Next tab".into(),
-        Action::GoToPreviousTab => "Previous tab".into(),
-        Action::TabNameInput { .. } => "Rename tab".into(),
-        Action::PaneNameInput { .. } => "Rename pane".into(),
-        Action::SessionNameInput { .. } => "Rename session".into(),
-        Action::CloseFocus => "Close pane".into(),
-        Action::ToggleFocusFullscreen => "Fullscreen".into(),
-        Action::TogglePaneEmbedOrFloating => "Float/embed pane".into(),
-        Action::ToggleFloatingPanes => "Toggle floating".into(),
-        Action::ToggleActiveSyncTab => "Sync tab input".into(),
-        Action::LaunchOrFocusPlugin { plugin, .. } => {
-            let url = plugin.location_string();
-            let name = url.rsplit(['/', ':']).next().unwrap_or(&url);
-            name.trim_end_matches(".wasm").to_string()
-        }
-        other => {
-            let debug = format!("{other:?}");
-            let name: String = debug.chars().take_while(|c| c.is_alphanumeric()).collect();
-            humanise(&name)
-        }
-    })
-}
-
-/// `GoToNextTab` → "Go to next tab".
-fn humanise(name: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in name.chars().enumerate() {
-        if c.is_uppercase() && i > 0 {
-            out.push(' ');
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn render_hotkeys(mode: InputMode, hotkeys: &[(String, String)], border: &str, rows: usize, cols: usize) -> String {
-    let width = hotkeys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
-    let title = humanise(&format!("{mode:?}"));
-    let mut out = vec![render_header(&title, true, AttentionStatus::Idle, border, cols, 0)];
-    // Leave room for the footer.
-    for (keys, label) in hotkeys.iter().take(rows.saturating_sub(2)) {
-        // │ + space + keys + 2 spaces + label + padding + │
-        let inner = cols.saturating_sub(2);
-        let keys = truncate(&format!("{keys:<width$}"), inner.saturating_sub(1));
-        let label = truncate(label, inner.saturating_sub(keys.chars().count() + 3));
-        let pad = " ".repeat(inner.saturating_sub(keys.chars().count() + label.chars().count() + 3));
-        out.push(format!(
-            "{border}│{RESET} \u{1b}[1m{keys}{RESET}  \u{1b}[2m{label}{RESET}{pad}{border}│{RESET}"
-        ));
-    }
-    out.push(render_footer(border, cols));
-    out.resize(rows, String::new());
-    out.truncate(rows);
-    out.join("\n")
-}
-
 fn render_header(
     name: &str,
     current: bool,

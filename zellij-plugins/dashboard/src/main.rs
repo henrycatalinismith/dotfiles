@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use zellij_tile::prelude::*;
+
+#[path = "../../shared/logical.rs"]
+mod logical;
 
 const RESET: &str = "\u{1b}[0m";
 /// Prints $HOME, then each session layout's name and contents, preceded by an ASCII
-/// record separator line. dashboard, opencode and sidebar are layouts but not sessions.
-const SESSIONS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|opencode|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
-/// Gives the client time to switch away before the dashboard's own session goes.
-const KILL_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; sleep 0.5; zellij delete-session --force "$1""#;
+/// record separator line. dashboard and sidebar are layouts but not sessions.
+const SESSIONS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
 
 struct Defined {
     name: String,
     cwd: String,
     tabs: usize,
+    layout: String,
 }
 
 #[derive(Default)]
@@ -20,7 +21,7 @@ struct Dashboard {
     permitted: bool,
     loaded: bool,
     sessions: Vec<Defined>,
-    live: Vec<SessionInfo>,
+    home: String,
     tabs: Vec<TabInfo>,
     selected: usize,
     /// Zellij's focused-pane frame colour, so the box matches its panes and the sidebar.
@@ -37,7 +38,6 @@ impl ZellijPlugin for Dashboard {
             PermissionType::RunCommands,
         ]);
         subscribe(&[
-            EventType::SessionUpdate,
             EventType::TabUpdate,
             EventType::ModeUpdate,
             EventType::Key,
@@ -51,37 +51,19 @@ impl ZellijPlugin for Dashboard {
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
                 self.permitted = true;
                 rename_plugin_pane(get_plugin_ids().plugin_id, "Dashboard");
-                if let Ok(snapshot) = get_session_list() {
-                    self.live = snapshot.live_sessions;
-                }
                 let mut ctx = BTreeMap::new();
                 ctx.insert("sessions".to_string(), String::new());
                 run_command(&["sh", "-c", SESSIONS_SCRIPT], ctx);
                 true
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("sessions") => {
-                self.sessions = parse_sessions(&String::from_utf8_lossy(&stdout));
+                (self.home, self.sessions) = parse_sessions(&String::from_utf8_lossy(&stdout));
                 self.loaded = true;
-                true
-            }
-            Event::SessionUpdate(sessions, _) => {
-                let current = sessions.iter().find(|s| s.is_current_session).map(|s| s.name.clone());
-                for s in sessions {
-                    match self.live.iter_mut().find(|e| e.name == s.name) {
-                        Some(existing) => *existing = s,
-                        None => self.live.push(s),
-                    }
-                }
-                if let Some(current) = current {
-                    for s in self.live.iter_mut() {
-                        s.is_current_session = s.name == current;
-                    }
-                }
                 true
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
-                false
+                true
             }
             Event::ModeUpdate(mode) => {
                 let border = fg_escape(mode.style.colors.frame_selected.base);
@@ -134,14 +116,8 @@ impl ZellijPlugin for Dashboard {
 }
 
 impl Dashboard {
-    fn current(&self) -> Option<&str> {
-        self.live.iter().find(|s| s.is_current_session).map(|s| s.name.as_str())
-    }
-
-    /// Defined sessions, leaving out the one the dashboard is in.
     fn items(&self) -> Vec<&Defined> {
-        let current = self.current();
-        self.sessions.iter().filter(|r| Some(r.name.as_str()) != current).collect()
+        self.sessions.iter().collect()
     }
 
     fn render_row(&self, r: &Defined, selected: bool, width: usize) -> String {
@@ -151,7 +127,7 @@ impl Dashboard {
         } else {
             ("", "\u{1b}[38;5;250m", "\u{1b}[38;5;243m")
         };
-        let live = self.live.iter().any(|s| s.name == r.name);
+        let live = logical::exists(&self.tabs, &r.name);
         let marker = if live { "\u{1b}[38;5;114m●" } else { " " };
         let right = match r.tabs {
             0 | 1 => String::new(),
@@ -183,63 +159,48 @@ impl Dashboard {
         true
     }
 
-    /// The dashboard is the only tab, so leaving should take its session with it.
     fn alone(&self) -> bool {
         self.tabs.len() <= 1
     }
 
+    /// Opens or switches to the session, then closes the dashboard and its tab.
     fn open_selected(&mut self) {
-        let Some((name, cwd)) = self.items().get(self.selected).map(|r| (r.name.clone(), r.cwd.clone())) else {
-            return;
-        };
-        if self.live.iter().any(|s| s.name == name) {
-            switch_session(Some(&name));
-        } else {
-            switch_session_with_layout(
-                Some(&name),
-                LayoutInfo::File(format!("{name}.kdl"), LayoutMetadata::default()),
-                Some(PathBuf::from(&cwd)),
-            );
-        }
-        match (self.alone(), self.current().map(str::to_string)) {
-            (true, Some(current)) => {
-                // Timers stop once no client is watching this session, so delete it from the host.
-                run_command(&["sh", "-c", KILL_SCRIPT, "sh", &current], BTreeMap::new());
-            }
-            _ => close_self(),
-        }
+        let Some(r) = self.items().get(self.selected).copied() else { return };
+        logical::open_session(&self.tabs, &r.name, &r.layout, &r.cwd, &self.home);
+        close_self();
     }
 
-    /// Esc swaps the dashboard for a fresh tab, or just closes it if there are others.
+    /// Esc swaps the dashboard for a fresh session, or just closes it if there are others.
     fn dismiss(&self) {
         if self.alone() {
-            new_tab::<&str>(None, None);
+            logical::new_blank_tab(&logical::fresh_name(&self.tabs), None);
         }
         close_self();
     }
 }
 
 /// Takes each layout's name, its first `cwd "…"` line (the layout-wide one) and its tab count.
-fn parse_sessions(out: &str) -> Vec<Defined> {
+fn parse_sessions(out: &str) -> (String, Vec<Defined>) {
     let mut chunks = out.split("\u{1e}\n");
     let home = chunks.next().unwrap_or("").trim().to_string();
     let expand = |p: String| match p.strip_prefix('~') {
         Some(rest) => format!("{home}{rest}"),
         None => p,
     };
-    chunks
+    let sessions = chunks
         .filter_map(|chunk| {
-            let mut lines = chunk.lines().map(str::trim);
-            let name = lines.next()?.to_string();
-            let lines: Vec<&str> = lines.collect();
+            let (name, layout) = chunk.split_once('\n').unwrap_or((chunk, ""));
+            let name = name.trim().to_string();
+            let lines: Vec<&str> = layout.lines().map(str::trim).collect();
             let cwd = lines
                 .iter()
                 .find(|l| l.starts_with("cwd "))
                 .and_then(|l| quoted_strings(l).into_iter().next());
             let tabs = lines.iter().filter(|l| l.starts_with("tab ") || **l == "tab").count();
-            Some(Defined { name, cwd: expand(cwd.unwrap_or_else(|| "~".into())), tabs })
+            Some(Defined { name, cwd: expand(cwd.unwrap_or_else(|| "~".into())), tabs, layout: layout.to_string() })
         })
-        .collect()
+        .collect();
+    (home, sessions)
 }
 
 fn quoted_strings(s: &str) -> Vec<String> {

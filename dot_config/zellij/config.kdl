@@ -20,7 +20,7 @@ ui {
   }
 }
 
-// One headless sidebar instance per session handles Ctrl+Tab and Super w.
+// One headless sidebar instance handles the tab keys below and Super w.
 // Its URL and mode must match the MessagePlugin binds below and the palette.
 load_plugins {
   "file:~/.config/zellij/plugins/sidebar.wasm" {
@@ -28,18 +28,22 @@ load_plugins {
   }
 }
 
-keybinds {
-  normal {
-    unbind "Alt up"
-    unbind "Alt down"
-    unbind "Alt right"
-    unbind "Alt left"
-  }
+// None of Zellij's own modes or keys: only these. Anything that creates, closes or
+// moves between tabs goes through the navigator so tabs stay in their logical session.
+keybinds clear-defaults=true {
   shared {
-    bind "Super Shift {" "Super {" { GoToPreviousTab; }
-    bind "Super Shift }" "Super }" { GoToNextTab; }
-    bind "Super t" { NewTab; }
-    bind "Super o" { NewTab { layout "opencode"; name "opencode"; }; }
+    bind "Super t" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "new-tab"
+        mode "navigator"
+      }
+    }
+    bind "Super o" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "new-opencode"
+        mode "navigator"
+      }
+    }
     // Closes the focused pane, or the tab if it's the last one. Via the sidebar so
     // closing the last tab doesn't close the window.
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
@@ -49,15 +53,73 @@ keybinds {
         mode "navigator"
       }
     }
-    bind "Super 1" { GoToTab 1; }
-    bind "Super 2" { GoToTab 2; }
-    bind "Super 3" { GoToTab 3; }
-    bind "Super 4" { GoToTab 4; }
-    bind "Super 5" { GoToTab 5; }
-    bind "Super 6" { GoToTab 6; }
-    bind "Super 7" { GoToTab 7; }
-    bind "Super 8" { GoToTab 8; }
-    bind "Super 9" { GoToTab 9; }
+    // Tabs within the session you're in.
+    bind "Super Shift {" "Super {" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "tab-prev"
+        mode "navigator"
+      }
+    }
+    bind "Super Shift }" "Super }" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "tab-next"
+        mode "navigator"
+      }
+    }
+    bind "Super 1" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-1"
+        mode "navigator"
+      }
+    }
+    bind "Super 2" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-2"
+        mode "navigator"
+      }
+    }
+    bind "Super 3" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-3"
+        mode "navigator"
+      }
+    }
+    bind "Super 4" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-4"
+        mode "navigator"
+      }
+    }
+    bind "Super 5" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-5"
+        mode "navigator"
+      }
+    }
+    bind "Super 6" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-6"
+        mode "navigator"
+      }
+    }
+    bind "Super 7" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-7"
+        mode "navigator"
+      }
+    }
+    bind "Super 8" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-8"
+        mode "navigator"
+      }
+    }
+    bind "Super 9" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "goto-9"
+        mode "navigator"
+      }
+    }
     bind "Super d" { NewPane "right"; }
     bind "Super Shift d" { NewPane "down"; }
     bind "Super Shift Enter" { ToggleFocusFullscreen; }
@@ -67,6 +129,7 @@ keybinds {
     bind "Super Alt down" { MoveFocus "down"; }
     // Jump to whatever finished, failed or is waiting on you.
     bind "Super j" { GoToNextAttention; }
+    // Every tab of every session, in sidebar order.
     bind "Ctrl Tab" {
       MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
         name "next"

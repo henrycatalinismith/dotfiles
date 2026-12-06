@@ -1,26 +1,25 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use zellij_tile::prelude::*;
+
+#[path = "../../shared/logical.rs"]
+mod logical;
 
 const RESET: &str = "\u{1b}[0m";
 /// Prints $HOME, then each session layout's name and contents, preceded by an ASCII
-/// record separator line. dashboard, opencode and sidebar are layouts but not sessions.
-const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|opencode|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
-// Baked in at build time; rerun build.sh after editing layouts/sidebar.kdl.
-const NEW_SESSION_LAYOUT: &str = include_str!("../../../dot_config/zellij/layouts/sidebar.kdl");
+/// record separator line. dashboard and sidebar are layouts but not sessions.
+const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
 
 #[derive(Clone, PartialEq)]
 enum Action {
     ChangeSession,
     RenameSession,
-    RenameTab,
     NewSession,
     BlankSession,
     NewTab,
     CloseTab,
     CloseSession,
     SwitchSession(String),
-    SwitchTab(String, usize, bool),
+    SwitchTab(usize),
     StartSession(usize),
 }
 
@@ -29,6 +28,7 @@ enum Action {
 struct SessionSpec {
     label: String,
     cwd: String,
+    layout: String,
 }
 
 #[derive(Clone)]
@@ -56,7 +56,6 @@ enum Page {
 #[derive(Clone, Copy, PartialEq)]
 enum Prompt {
     RenameSession,
-    RenameTab,
 }
 
 #[derive(Default)]
@@ -65,9 +64,9 @@ struct Palette {
     prompt: Option<Prompt>,
     query: String,
     selected: usize,
-    sessions: Vec<SessionInfo>,
     tabs: Vec<TabInfo>,
     permitted: bool,
+    home: String,
     specs: Vec<SessionSpec>,
     panes: PaneManifest,
     /// Last (x, y, width, height) sent to Zellij, so layout updates don't loop.
@@ -89,7 +88,6 @@ impl ZellijPlugin for Palette {
             PermissionType::RunCommands,
         ]);
         subscribe(&[
-            EventType::SessionUpdate,
             EventType::TabUpdate,
             EventType::PaneUpdate,
             EventType::Key,
@@ -106,16 +104,9 @@ impl ZellijPlugin for Palette {
                 let id = get_plugin_ids().plugin_id;
                 self.place();
                 rename_plugin_pane(id, "Command Palette");
-                if let Ok(snapshot) = get_session_list() {
-                    self.merge_sessions(snapshot.live_sessions);
-                }
                 let mut ctx = BTreeMap::new();
                 ctx.insert("specs".to_string(), String::new());
                 run_command(&["sh", "-c", SPECS_SCRIPT], ctx);
-                true
-            }
-            Event::SessionUpdate(sessions, _) => {
-                self.merge_sessions(sessions);
                 true
             }
             Event::TabUpdate(tabs) => {
@@ -129,7 +120,7 @@ impl ZellijPlugin for Palette {
                 false
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
-                self.specs = parse_specs(&String::from_utf8_lossy(&stdout));
+                (self.home, self.specs) = parse_specs(&String::from_utf8_lossy(&stdout));
                 true
             }
             Event::Key(key) => self.handle_key(key),
@@ -144,7 +135,6 @@ impl ZellijPlugin for Palette {
         }
         let placeholder = match (self.prompt, self.page) {
             (Some(Prompt::RenameSession), _) => "New session name",
-            (Some(Prompt::RenameTab), _) => "New tab name",
             (_, Some(Page::Sessions)) => "Switch to session…",
             (_, Some(Page::NewSession)) => "Start session…",
             _ => "Search commands, sessions, and tabs…",
@@ -183,23 +173,19 @@ impl ZellijPlugin for Palette {
 }
 
 impl Palette {
-    fn merge_sessions(&mut self, incoming: Vec<SessionInfo>) {
-        let current = incoming.iter().find(|s| s.is_current_session).map(|s| s.name.clone());
-        for s in incoming {
-            match self.sessions.iter_mut().find(|e| e.name == s.name) {
-                Some(existing) => *existing = s,
-                None => self.sessions.push(s),
-            }
-        }
-        if let Some(current) = current {
-            for s in self.sessions.iter_mut() {
-                s.is_current_session = s.name == current;
-            }
-        }
+    fn current_session(&self) -> Option<&str> {
+        logical::current(&self.tabs)
     }
 
-    fn current_session(&self) -> Option<&SessionInfo> {
-        self.sessions.iter().find(|s| s.is_current_session)
+    fn send(&self, name: &str) {
+        // Only the sidebar's headless navigator acts on these.
+        let mut config = BTreeMap::new();
+        config.insert("mode".to_string(), "navigator".to_string());
+        pipe_message_to_plugin(
+            MessageToPlugin::new(name)
+                .with_plugin_url("file:~/.config/zellij/plugins/sidebar.wasm")
+                .with_plugin_config(config),
+        );
     }
 
     fn items(&self) -> Vec<Item> {
@@ -210,7 +196,6 @@ impl Palette {
                     Item::new("New Session", "", true, Action::NewSession),
                     Item::new("Switch Session…", "", true, Action::ChangeSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
-                    Item::new("Rename Tab", "", true, Action::RenameTab),
                     Item::new("New Tab", "⌘T", false, Action::NewTab),
                     Item::new("Close Tab", "⌘W", false, Action::CloseTab),
                     Item::new("Close Session", "", false, Action::CloseSession),
@@ -244,19 +229,20 @@ impl Palette {
     }
 
     fn session_items(&self) -> Vec<Item> {
-        self.sessions
-            .iter()
-            .map(|s| Item {
-                title: s.name.clone(),
+        let current = self.current_session();
+        logical::groups(&self.tabs)
+            .into_iter()
+            .map(|(name, tabs)| Item {
                 detail: format!(
                     "{} tab{}{}",
-                    s.tabs.len(),
-                    if s.tabs.len() == 1 { "" } else { "s" },
-                    if s.is_current_session { " · current" } else { "" }
+                    tabs.len(),
+                    if tabs.len() == 1 { "" } else { "s" },
+                    if current == Some(name.as_str()) { " · current" } else { "" }
                 ),
+                title: name.clone(),
                 hint: "session".into(),
                 submenu: false,
-                action: Action::SwitchSession(s.name.clone()),
+                action: Action::SwitchSession(name),
             })
             .collect()
     }
@@ -266,7 +252,7 @@ impl Palette {
             .iter()
             .enumerate()
             .map(|(i, spec)| {
-                let running = self.sessions.iter().any(|s| s.name == spec.label);
+                let running = logical::exists(&self.tabs, &spec.label);
                 Item {
                     title: spec.label.clone(),
                     detail: if running { "running".into() } else { tildify(&spec.cwd) },
@@ -308,29 +294,20 @@ impl Palette {
         }
     }
 
-    fn start_session(&self, spec: &SessionSpec) {
-        if self.sessions.iter().any(|s| s.name == spec.label) {
-            switch_session(Some(&spec.label));
-            return;
-        }
-        switch_session_with_layout(
-            Some(&spec.label),
-            LayoutInfo::File(format!("{}.kdl", spec.label), LayoutMetadata::default()),
-            Some(PathBuf::from(&spec.cwd)),
-        );
-    }
-
     fn tab_items(&self) -> Vec<Item> {
-        self.sessions
+        self.tabs
             .iter()
-            .flat_map(|s| {
-                s.tabs.iter().map(move |t| Item {
-                    title: t.name.clone(),
-                    detail: s.name.clone(),
+            .map(|t| {
+                // Tab names are just `{session}/{tab_id}`, so go by the focused pane's title.
+                let panes = self.panes.panes.get(&t.position).into_iter().flatten().filter(|p| !p.is_plugin);
+                let title = panes.clone().find(|p| p.is_focused).or_else(|| panes.clone().next()).map(|p| p.title.clone());
+                Item {
+                    title: title.unwrap_or_else(|| t.name.clone()),
+                    detail: logical::session_of(&t.name).to_string(),
                     hint: "tab".into(),
                     submenu: false,
-                    action: Action::SwitchTab(s.name.clone(), t.position, s.is_current_session),
-                })
+                    action: Action::SwitchTab(t.position),
+                }
             })
             .collect()
     }
@@ -343,13 +320,7 @@ impl Palette {
 
     fn open_prompt(&mut self, prompt: Prompt) {
         self.query = match prompt {
-            Prompt::RenameSession => self.current_session().map(|s| s.name.clone()).unwrap_or_default(),
-            Prompt::RenameTab => self
-                .tabs
-                .iter()
-                .find(|t| t.active)
-                .map(|t| t.name.clone())
-                .unwrap_or_default(),
+            Prompt::RenameSession => self.current_session().map(str::to_string).unwrap_or_default(),
         };
         self.prompt = Some(prompt);
     }
@@ -371,10 +342,14 @@ impl Palette {
             return;
         }
         match prompt {
-            Prompt::RenameSession => rename_session(&value),
-            Prompt::RenameTab => {
-                if let Some(tab) = self.tabs.iter().find(|t| t.active) {
-                    rename_tab_with_id(tab.tab_id as u64, &value);
+            Prompt::RenameSession => {
+                let value = logical::clean(&value);
+                let Some(current) = self.current_session().map(str::to_string) else { return };
+                if value.is_empty() || (value != current && logical::exists(&self.tabs, &value)) {
+                    return;
+                }
+                for t in self.tabs.iter().filter(|t| logical::session_of(&t.name) == current) {
+                    rename_tab_with_id(t.tab_id as u64, logical::full_name(&value, Some(t.tab_id)));
                 }
             }
         }
@@ -384,57 +359,24 @@ impl Palette {
     fn run(&mut self, action: Action) {
         match action {
             Action::ChangeSession => return self.open_page(Page::Sessions),
-            Action::CloseSession => {
-                close_self();
-                let other = self.sessions.iter().find(|s| !s.is_current_session);
-                match (self.current_session(), other) {
-                    (Some(current), Some(other)) => {
-                        let current = current.name.clone();
-                        switch_session(Some(&other.name));
-                        let _ = kill_sessions(&[current]);
-                    }
-                    _ => quit_zellij(),
-                }
-                return;
-            }
+            Action::CloseSession => self.send("close-session"),
             Action::RenameSession => return self.open_prompt(Prompt::RenameSession),
-            Action::RenameTab => return self.open_prompt(Prompt::RenameTab),
             Action::NewSession => return self.open_page(Page::NewSession),
-            Action::BlankSession => switch_session_with_layout(
-                None,
-                LayoutInfo::Stringified(NEW_SESSION_LAYOUT.to_string()),
-                None,
-            ),
+            Action::BlankSession => self.send("new-session"),
             Action::StartSession(i) => {
                 if let Some(spec) = self.specs.get(i) {
-                    self.start_session(spec);
+                    logical::open_session(&self.tabs, &spec.label, &spec.layout, &spec.cwd, &self.home);
                 }
             }
-            Action::NewTab => {
-                new_tab::<&str>(None, None);
-            }
-            Action::CloseTab => {
-                // The sidebar's navigator keeps the last tab from closing the window.
-                let mut config = BTreeMap::new();
-                config.insert("mode".to_string(), "navigator".to_string());
-                pipe_message_to_plugin(
-                    MessageToPlugin::new("close-tab")
-                        .with_plugin_url("file:~/.config/zellij/plugins/sidebar.wasm")
-                        .with_plugin_config(config),
-                );
-            }
+            Action::NewTab => self.send("new-tab"),
+            // The sidebar's navigator keeps the last tab from closing the window.
+            Action::CloseTab => self.send("close-tab"),
             Action::SwitchSession(name) => {
-                if self.current_session().map(|s| s.name != name).unwrap_or(true) {
-                    switch_session(Some(&name));
+                if self.current_session() != Some(name.as_str()) {
+                    logical::switch_to(&self.tabs, &name);
                 }
             }
-            Action::SwitchTab(session, position, is_current) => {
-                if is_current {
-                    switch_tab_to(position as u32 + 1);
-                } else {
-                    switch_session_with_focus(&session, Some(position), None);
-                }
-            }
+            Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
         }
         close_self();
     }
@@ -617,25 +559,31 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i64> {
     Some(score)
 }
 
-/// Takes each layout's name and its first `cwd "…"` line, which is the layout-wide one.
-fn parse_specs(out: &str) -> Vec<SessionSpec> {
+/// Takes $HOME, then each layout's name, contents and first `cwd "…"` line, which is the
+/// layout-wide one.
+fn parse_specs(out: &str) -> (String, Vec<SessionSpec>) {
     let mut chunks = out.split("\u{1e}\n");
     let home = chunks.next().unwrap_or("").trim().to_string();
     let expand = |p: String| match p.strip_prefix('~') {
         Some(rest) => format!("{home}{rest}"),
         None => p,
     };
-    chunks
+    let specs = chunks
         .filter_map(|chunk| {
-            let mut lines = chunk.lines();
-            let label = lines.next()?.trim().to_string();
-            let cwd = lines
+            let (label, layout) = chunk.split_once('\n').unwrap_or((chunk, ""));
+            let cwd = layout
+                .lines()
                 .map(str::trim)
                 .find(|l| l.starts_with("cwd "))
                 .and_then(|l| quoted_strings(l).into_iter().next());
-            Some(SessionSpec { label, cwd: expand(cwd.unwrap_or_else(|| "~".into())) })
+            Some(SessionSpec {
+                label: label.trim().to_string(),
+                cwd: expand(cwd.unwrap_or_else(|| "~".into())),
+                layout: layout.to_string(),
+            })
         })
-        .collect()
+        .collect();
+    (home, specs)
 }
 
 fn quoted_strings(s: &str) -> Vec<String> {
