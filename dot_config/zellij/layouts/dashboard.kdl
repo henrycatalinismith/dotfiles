@@ -1,5 +1,5 @@
 // Zellij's startup layout: just the dashboard, which is a sidebar in dashboard mode
-// (the project picker) beside the moon. New tabs get sidebar.kdl's sidebar via the
+// (the project picker) beside the bonsai. New tabs get sidebar.kdl's sidebar via the
 // same new_tab_template. Keep in sync with DASHBOARD_TAB in the sidebar plugin.
 layout {
     new_tab_template {
@@ -18,7 +18,7 @@ layout {
                 }
             }
             pane borderless=true command="sh" {
-                args "-c" "exec ~/.local/bin/dashboard-moon"
+                args "-c" "exec ~/.local/bin/dashboard-splash"
             }
         }
     }

@@ -2,6 +2,7 @@
 # want. Not a record of everything installed, so don't suggest adding the rest.
 
 brew "atuin"
+brew "cbonsai"
 brew "chezmoi"
 brew "direnv"
 brew "ffmpeg"

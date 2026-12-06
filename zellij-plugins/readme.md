@@ -94,7 +94,7 @@ These are deliberate. Don't simplify them away.
   Esc does the same with a fresh blank project, or just closes it if other tabs
   exist. Each layout's first `cwd "…"` line is the project's cwd, and `tab` lines
   must start their line so they can be rewritten. The right of the tab is
-  `~/.local/bin/dashboard-moon` (`phoon | lolcat`, centred), which never exits.
+  `~/.local/bin/dashboard-splash` (a `cbonsai` growing live), which never exits.
 
 The plugin address and `mode "navigator"` must match exactly in two places
 or messages silently go nowhere: `load_plugins` and the keybinds in

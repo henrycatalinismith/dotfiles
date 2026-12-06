@@ -60,7 +60,7 @@ struct Sidebar {
     tab_had_terminals: bool,
     /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab and ⌘W.
     navigator: bool,
-    /// Fills the dashboard tab with just the New Project page, beside the moon.
+    /// Fills the dashboard tab with just the New Project page, beside the bonsai.
     dashboard: bool,
     ticks: u32,
     /// Foreground escapes for the theme's selected and unselected pane frames.
@@ -97,7 +97,7 @@ const DASHBOARD_TAB: &str = r#"layout {
                 }
             }
             pane borderless=true command="sh" {
-                args "-c" "exec ~/.local/bin/dashboard-moon"
+                args "-c" "exec ~/.local/bin/dashboard-splash"
             }
         }
     }
