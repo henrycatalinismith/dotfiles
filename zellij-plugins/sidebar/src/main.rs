@@ -60,6 +60,8 @@ struct Sidebar {
     tab_had_terminals: bool,
     /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab and ⌘W.
     navigator: bool,
+    /// Fills the dashboard tab with just the New Project page, beside the moon.
+    dashboard: bool,
     ticks: u32,
     /// Foreground escapes for the theme's selected and unselected pane frames.
     frame_selected: String,
@@ -88,8 +90,15 @@ struct Sidebar {
 const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
 const DASHBOARD_TAB: &str = r#"layout {
     tab name="Dashboard" {
-        pane borderless=true {
-            plugin location="file:~/.config/zellij/plugins/dashboard.wasm"
+        pane split_direction="vertical" {
+            pane size=30 borderless=true focus=true {
+                plugin location="file:~/.config/zellij/plugins/sidebar.wasm" {
+                    mode "dashboard"
+                }
+            }
+            pane borderless=true command="sh" {
+                args "-c" "exec ~/.local/bin/dashboard-moon"
+            }
         }
     }
 }"#;
@@ -100,6 +109,7 @@ impl ZellijPlugin for Sidebar {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         self.plugin_id = get_plugin_ids().plugin_id;
         self.navigator = configuration.get("mode").map(String::as_str) == Some("navigator");
+        self.dashboard = configuration.get("mode").map(String::as_str) == Some("dashboard");
         if self.navigator {
             // If MessagePlugin had to launch us as a pane, get out of the way.
             set_selectable(false);
@@ -132,6 +142,10 @@ impl ZellijPlugin for Sidebar {
                     hide_self();
                 } else {
                     set_selectable(true);
+                }
+                if self.dashboard {
+                    self.open_palette();
+                    self.palette.open_page(Page::NewProject);
                 }
                 set_timeout(TICK);
                 true
@@ -172,7 +186,7 @@ impl ZellijPlugin for Sidebar {
                     .flatten()
                     .any(|p| p.is_plugin && p.is_focused && p.id == own_id);
                 // Like a floating palette, it goes away once you click elsewhere.
-                if was_focused && !self.focused && self.view == View::Palette {
+                if was_focused && !self.focused && self.view == View::Palette && !self.dashboard {
                     self.view = View::List;
                 }
                 self.close_tab_if_orphaned(&panes);
@@ -245,8 +259,10 @@ impl ZellijPlugin for Sidebar {
             None => format!("{border}╭{}╮{RESET}", "─".repeat(inner)),
         };
         out.insert(0, top);
-        out.push(format!("{border}├{}┤{RESET}", "─".repeat(inner)));
-        out.push(self.render_buttons(&border, cols));
+        if !self.dashboard {
+            out.push(format!("{border}├{}┤{RESET}", "─".repeat(inner)));
+            out.push(self.render_buttons(&border, cols));
+        }
         out.push(format!("{border}╰{}╯{RESET}", "─".repeat(inner)));
         out.truncate(rows);
         print!("{}", out.join("\n"));
@@ -255,7 +271,7 @@ impl ZellijPlugin for Sidebar {
     fn pipe(&mut self, msg: PipeMessage) -> bool {
         // The navigator picks which sidebar opens the palette: the one in the tab you're in.
         if !self.navigator {
-            if msg.name == "open-palette" && self.in_active_tab() {
+            if msg.name == "open-palette" && self.in_active_tab() && !self.dashboard {
                 self.open_palette();
                 return true;
             }
@@ -303,7 +319,7 @@ impl Sidebar {
     /// Without this, closing the last terminal leaves a tab holding only the sidebar.
     fn close_tab_if_orphaned(&mut self, panes: &PaneManifest) {
         // The tab's own sidebar handles this; the navigator doing it too opens two dashboards.
-        if self.navigator {
+        if self.navigator || self.dashboard {
             return;
         }
         let own_id = self.plugin_id;
@@ -543,7 +559,7 @@ impl Sidebar {
 
     /// Lines between the box's top edge and the divider above the buttons.
     fn body_rows(&self) -> usize {
-        self.height.saturating_sub(4)
+        self.height.saturating_sub(if self.dashboard { 2 } else { 4 })
     }
 
     fn clamp_inbox_scroll(&mut self) {
@@ -677,7 +693,7 @@ impl Sidebar {
         mine.is_some() && mine == self.current_tabs.iter().find(|t| t.active).map(|t| t.position)
     }
 
-    /// Asks the active tab's sidebar to open the palette. Tabs without one (the dashboard)
+    /// Asks the active tab's sidebar to open the palette. Tabs without one
     /// get nothing, where a keybind's MessagePlugin would launch a stray sidebar.
     fn forward_palette(&self) {
         let Some(position) = self.current_tabs.iter().find(|t| t.active).map(|t| t.position) else {
@@ -705,8 +721,33 @@ impl Sidebar {
 
     /// Back to the project list, handing focus back to the terminal before any tab switch.
     fn close_palette(&mut self) {
+        if self.dashboard {
+            return;
+        }
         self.view = View::List;
         focus_previous_pane();
+    }
+
+    /// Closes the dashboard's tab, once whatever replaces it has been opened.
+    fn close_dashboard(&self) {
+        let own_id = self.plugin_id;
+        let position = self
+            .current_panes
+            .panes
+            .iter()
+            .find(|(_, ps)| ps.iter().any(|p| p.is_plugin && p.id == own_id))
+            .map(|(position, _)| *position);
+        if let Some(t) = self.current_tabs.iter().find(|t| Some(t.position) == position) {
+            close_tab_with_id(t.tab_id as u64);
+        }
+    }
+
+    /// Esc on the dashboard swaps it for a fresh project, or just closes it if there are others.
+    fn dismiss_dashboard(&self) {
+        if self.current_tabs.len() <= 1 {
+            logical::new_blank_tab(&logical::fresh_name(&self.current_tabs), None);
+        }
+        self.close_dashboard();
     }
 
     fn palette_items(&self) -> Vec<Item> {
@@ -740,7 +781,10 @@ impl Sidebar {
                     self.specs
                         .iter()
                         .enumerate()
-                        .map(|(i, spec)| Item::new(&spec.label, "", false, Action::StartProject(i))),
+                        .map(|(i, spec)| {
+                            let running = if logical::exists(&self.current_tabs, &spec.label) { "●" } else { "" };
+                            Item::new(&spec.label, running, false, Action::StartProject(i))
+                        }),
                 );
                 items
             }
@@ -793,6 +837,7 @@ impl Sidebar {
                     logical::open_project(&self.current_tabs, &spec.label, &spec.layout, &spec.cwd, &self.home);
                 }
             }
+            _ if self.dashboard => {}
             Action::NewTab => {
                 let project = self.project_for_new_tab();
                 logical::new_blank_tab(&project, self.focused_cwd().as_deref());
@@ -815,6 +860,9 @@ impl Sidebar {
             Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
             Action::ChangeProject | Action::NewProject | Action::RenameProject => {}
         }
+        if self.dashboard {
+            self.close_dashboard();
+        }
     }
 
     fn rename_project(&mut self) {
@@ -830,7 +878,14 @@ impl Sidebar {
     }
 
     fn palette_back(&mut self) {
-        if self.palette.prompt.is_some() {
+        if self.dashboard {
+            if self.palette.query.is_empty() {
+                self.dismiss_dashboard();
+            } else {
+                self.palette.query.clear();
+                self.palette.selected = 0;
+            }
+        } else if self.palette.prompt.is_some() {
             self.palette.prompt = None;
             self.palette.query.clear();
         } else if self.palette.page != Page::Root {
@@ -843,8 +898,11 @@ impl Sidebar {
     fn palette_key(&mut self, key: KeyWithModifier) -> bool {
         match self.palette.key(&key) {
             Input::Ignored => return false,
+            // Backspace and ← go back too, which on the dashboard would close it.
+            Input::Back if self.dashboard && key.bare_key != BareKey::Esc => {}
             Input::Edited => {}
             Input::Back => self.palette_back(),
+            Input::Close if self.dashboard => self.dismiss_dashboard(),
             Input::Close => self.close_palette(),
             Input::Move(delta) => {
                 let len = self.palette_items().len();
@@ -910,7 +968,7 @@ impl Sidebar {
 
     /// The view button at a pane position. Glyphs sit at columns 2, 5 and 8.
     fn button_at(&self, line: isize, col: usize) -> Option<View> {
-        if self.height < 4 || line != self.height as isize - 2 || col < 1 {
+        if self.dashboard || self.height < 4 || line != self.height as isize - 2 || col < 1 {
             return None;
         }
         BUTTONS.get((col - 1) / 3).copied()

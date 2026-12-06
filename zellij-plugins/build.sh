@@ -8,5 +8,4 @@ rustup toolchain install stable --profile minimal --target wasm32-wasip1
 rustup run stable cargo build --release
 mkdir -p ~/.config/zellij/plugins
 cp target/wasm32-wasip1/release/sidebar.wasm ~/.config/zellij/plugins/sidebar.wasm
-cp target/wasm32-wasip1/release/dashboard.wasm ~/.config/zellij/plugins/dashboard.wasm
 echo "Installed. Reload with: zellij action start-or-reload-plugin file:~/.config/zellij/plugins/sidebar.wasm"

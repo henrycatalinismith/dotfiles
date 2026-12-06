@@ -1,12 +1,12 @@
 # zellij-plugins
 
-Two Zellij plugins, `sidebar` and `dashboard`, that make Zellij feel like
+A Zellij plugin, `sidebar`, that makes Zellij feel like
 [Rex](https://superlogical.com) (Superlogical's terminal multiplexer). Rex is
 the reference: when in doubt about how something should behave, do what Rex
 does.
 
-`build.sh` builds them all to wasm and installs them to
-`~/.config/zellij/plugins/{sidebar,dashboard}.wasm`. chezmoi runs it
+`build.sh` builds it to wasm and installs it to
+`~/.config/zellij/plugins/sidebar.wasm`. chezmoi runs it
 whenever the source changes (`.chezmoiscripts/run_onchange_after_build-zellij-plugins.sh.tmpl`).
 This directory is in `.chezmoiignore`, so the source itself isn't installed.
 
@@ -82,16 +82,19 @@ These are deliberate. Don't simplify them away.
   (⌘W: closes the focused pane, or the tab if it's the last one) from
   keybinds. It also claims stray tabs. ⇧⌘P sends it `palette`, which it
   forwards as `open-palette` to the sidebar in the active tab by plugin id, so
-  the dashboard tab (no sidebar) gets nothing instead of a stray sidebar pane. Only this one acts on messages:
+  the dashboard tab (whose sidebar ignores it) gets nothing instead of a stray sidebar pane. Only this one acts on messages:
   with one instance per tab reacting, each would act in turn as the previous
   one switched tabs.
-- **dashboard**: a full-tab list of the project layouts in
-  `~/.config/zellij/layouts` (↑↓ / j k, Enter to open, Esc for a fresh
-  project). It's the only tab of `layouts/dashboard.kdl`, which is Zellij's
-  `default_layout`, so it's what you see at startup. It also replaces the last
-  tab when you close it. It closes its own tab once you pick something. Each
-  layout's first `cwd "…"` line is the project's cwd, and `tab` lines must
-  start their line so they can be rewritten.
+- **sidebar, `mode "dashboard"`**: the left of the dashboard tab, the only
+  tab of `layouts/dashboard.kdl`, which is Zellij's `default_layout`, so it's
+  what you see at startup. It also replaces the last tab when you close it
+  (`DASHBOARD_TAB`, which must match the layout). It's the palette's New
+  Project page and nothing else: no buttons, no other views, and it ignores
+  `open-palette`. Picking something opens it and closes the dashboard's tab.
+  Esc does the same with a fresh blank project, or just closes it if other tabs
+  exist. Each layout's first `cwd "…"` line is the project's cwd, and `tab` lines
+  must start their line so they can be rewritten. The right of the tab is
+  `~/.local/bin/dashboard-moon` (`phoon | lolcat`, centred), which never exits.
 
 The plugin address and `mode "navigator"` must match exactly in two places
 or messages silently go nowhere: `load_plugins` and the keybinds in
