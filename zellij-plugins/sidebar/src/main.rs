@@ -243,8 +243,9 @@ impl ZellijPlugin for Sidebar {
             let lock = format!("{}{lock_colour}", style(self.lock_hovered));
             let inbox_colour = if self.inbox { ACTIVE_FG } else { "" };
             let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
+            let inbox_glyph = if self.inbox_rows.is_empty() { "\u{f0687}" } else { "\u{f1272}" };
             out.push(format!(
-                " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET} {inbox}\u{f0687}{RESET}"
+                " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET} {inbox}{inbox_glyph}{RESET}"
             ));
         }
         print!("{}", out.join("\n"));
