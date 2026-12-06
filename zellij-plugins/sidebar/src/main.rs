@@ -847,7 +847,7 @@ fn program_title(title: &str, command: &str, program: &str) -> bool {
 fn icon_for(program: &str) -> (&'static str, u8, u8) {
     match program {
         "nvim" | "vim" | "vi" => ("\u{e6ae}", 32, 231),
-        "hx" | "helix" => ("\u{f0b5b}", 97, 231),
+        "hx" | "helix" => ("\u{f11c}", 97, 231),
         "lazygit" => ("\u{f02a2}", 71, 231),
         "git" | "tig" | "chezmoi" => ("\u{f440}", 71, 231),
         "opencode" => ("\u{f167a}", 166, 231),
