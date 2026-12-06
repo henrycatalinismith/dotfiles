@@ -15,33 +15,17 @@ struct Row {
     is_current_session: bool,
     is_active_tab: bool,
     status: AttentionStatus,
-    /// An opencode session that finished while you weren't looking at it.
-    ready: bool,
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TICK: f64 = 0.1;
-/// Sessions and opencode status are polled every this many ticks.
+/// Sessions are polled every this many ticks.
 const POLL_EVERY: u32 = 10;
-/// A working opencode session keeps updating after its last idle time. Idle sessions can
-/// get a few trailing writes just after going idle, hence the one-second allowance.
-/// Prints `B|I <tab> title <tab> time_idle` per session, then `S <tab> title <tab> seen` from
-/// the log of when each session's tab was last looked at.
-const BUSY_QUERY: &str = r#"t=$(printf '\t'); sqlite3 -readonly -separator "$t" ~/.local/share/opencode/opencode.db \
-    "select case when time_updated > coalesce(time_idle, 0) + 1000 then 'B' else 'I' end, title, \
-    coalesce(time_idle, 0) from session_v2 where parent_id is null and time_archived is null"
-f="$HOME/.local/state/zellij/opencode-seen"; [ -f "$f" ] && awk '{print "S\t" $0}' "$f"; true"#;
-/// Records that an opencode session's tab has just been looked at, so it's no longer ready.
-const SEEN_SCRIPT: &str = r#"d="$HOME/.local/state/zellij"; f="$d/opencode-seen"; mkdir -p "$d"; touch "$f"
-now=$(( $(date +%s) * 1000 + 999 )); t=$(printf '\t')
-# An empty title holds the baseline for sessions never looked at, such as renamed ones.
-grep -q "^$t" "$f" || printf '\t%s\n' "$now" >> "$f"
-awk -F'\t' -v t="$1" '$1 != t' "$f" > "$f.tmp"
-printf '%s\t%s\n' "$1" "$now" >> "$f.tmp" && mv "$f.tmp" "$f""#;
-const READY_FG: &str = "\u{1b}[38;5;75m";
+/// Blue, like the working spinner.
+const ACTIVE_FG: &str = "\u{1b}[38;5;75m";
 
 enum Line {
-    Header(String, bool, AttentionStatus, usize),
+    Header(String, bool, AttentionStatus),
     Item(usize),
     Footer(bool),
 }
@@ -62,11 +46,6 @@ struct Sidebar {
     tab_had_terminals: bool,
     /// Headless instance (loaded via `load_plugins`) that handles Ctrl+Tab and ⌘W.
     navigator: bool,
-    /// Titles of opencode sessions that are currently working.
-    busy_titles: Vec<String>,
-    /// When each opencode session last went idle, and when its tab was last looked at (ms).
-    idle_at: BTreeMap<String, u64>,
-    seen_at: BTreeMap<String, u64>,
     ticks: u32,
     /// Foreground escapes for the theme's selected and unselected pane frames.
     frame_selected: String,
@@ -139,7 +118,6 @@ impl ZellijPlugin for Sidebar {
             EventType::PermissionRequestResult,
             EventType::ModeUpdate,
             EventType::Timer,
-            EventType::RunCommandResult,
         ]);
     }
 
@@ -153,7 +131,6 @@ impl ZellijPlugin for Sidebar {
                     set_selectable(true);
                 }
                 self.refresh_sessions();
-                self.poll_busy();
                 set_timeout(TICK);
                 true
             }
@@ -162,38 +139,9 @@ impl ZellijPlugin for Sidebar {
                 self.ticks = self.ticks.wrapping_add(1);
                 if self.ticks % POLL_EVERY == 0 {
                     self.refresh_sessions();
-                    self.poll_busy();
                     return true;
                 }
                 self.rows.iter().any(|r| r.status == AttentionStatus::Working)
-            }
-            Event::RunCommandResult(Some(0), stdout, _, ctx) if ctx.contains_key("busy") => {
-                let mut busy = Vec::new();
-                let mut idle_at = BTreeMap::new();
-                let mut seen_at = BTreeMap::new();
-                for line in String::from_utf8_lossy(&stdout).lines() {
-                    let mut f = line.splitn(3, '\t');
-                    let (Some(kind), Some(title), Some(ms)) = (f.next(), f.next(), f.next()) else { continue };
-                    let ms = ms.trim().parse().unwrap_or(0);
-                    match kind {
-                        "B" => busy.push(title.to_string()),
-                        "I" => {
-                            idle_at.insert(title.to_string(), ms);
-                        }
-                        "S" => {
-                            seen_at.insert(title.to_string(), ms);
-                        }
-                        _ => {}
-                    }
-                }
-                if busy != self.busy_titles || idle_at != self.idle_at || seen_at != self.seen_at {
-                    self.busy_titles = busy;
-                    self.idle_at = idle_at;
-                    self.seen_at = seen_at;
-                    self.rebuild();
-                    return true;
-                }
-                false
             }
             Event::ModeUpdate(mode) => {
                 let colours = &mode.style.colors;
@@ -274,8 +222,8 @@ impl ZellijPlugin for Sidebar {
             for line in self.lines.iter().skip(self.scroll).take(rows) {
                 out.push(match line {
                     Line::Footer(current) => render_footer(frame(*current), cols),
-                    Line::Header(name, current, status, ready) => {
-                        render_header(name, *current, *status, *ready, frame(*current), cols, self.ticks)
+                    Line::Header(name, current, status) => {
+                        render_header(name, *current, *status, frame(*current), cols, self.ticks)
                     }
                     Line::Item(i) => {
                         let row = &self.rows[*i];
@@ -293,7 +241,7 @@ impl ZellijPlugin for Sidebar {
             let (lock_glyph, lock_colour) =
                 if self.locked { ("\u{f023}", "\u{1b}[38;5;203m") } else { ("\u{f09c}", "") };
             let lock = format!("{}{lock_colour}", style(self.lock_hovered));
-            let inbox_colour = if self.inbox { READY_FG } else { "" };
+            let inbox_colour = if self.inbox { ACTIVE_FG } else { "" };
             let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
             out.push(format!(
                 " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET} {inbox}\u{f0687}{RESET}"
@@ -446,65 +394,6 @@ impl Sidebar {
         self.recorded = Some(name);
     }
 
-    fn poll_busy(&self) {
-        if self.navigator {
-            return;
-        }
-        let mut ctx = BTreeMap::new();
-        ctx.insert("busy".to_string(), String::new());
-        run_command(&["sh", "-c", BUSY_QUERY], ctx);
-    }
-
-    /// opencode cuts long pane titles short with "…", so match those by prefix.
-    fn full_title(&self, pane_title: &str) -> String {
-        let Some(prefix) = pane_title.strip_suffix('…') else { return pane_title.to_string() };
-        self.idle_at
-            .keys()
-            .chain(&self.busy_titles)
-            .find(|t| t.starts_with(prefix))
-            .cloned()
-            .unwrap_or_else(|| pane_title.to_string())
-    }
-
-    /// Sessions never looked at (e.g. renamed since) fall back to when tracking began.
-    fn is_ready(&self, title: &str) -> bool {
-        let title = &self.full_title(title);
-        let seen = self.seen_at.get(title).or_else(|| self.seen_at.get(""));
-        !self.busy_titles.iter().any(|b| b == title)
-            && seen.is_some_and(|seen| self.idle_at.get(title).is_some_and(|idle| idle > seen))
-    }
-
-    /// The sidebar in the tab you're looking at records its opencode sessions as seen.
-    fn mark_seen(&mut self) {
-        if self.navigator || !self.permitted || self.session_name.is_none() {
-            return;
-        }
-        let own_id = self.plugin_id;
-        let Some((position, panes)) = self
-            .current_panes
-            .panes
-            .iter()
-            .find(|(_, ps)| ps.iter().any(|p| p.is_plugin && p.id == own_id))
-        else {
-            return;
-        };
-        if !self.current_tabs.iter().any(|t| t.position == *position && t.active) {
-            return;
-        }
-        let titles: Vec<String> = panes
-            .iter()
-            .filter_map(|p| p.title.strip_prefix("OC | ").map(|t| self.full_title(t)))
-            .collect();
-        for title in titles {
-            let idle = self.idle_at.get(&title).copied().unwrap_or(0);
-            if self.seen_at.get(&title).is_some_and(|seen| *seen >= idle) {
-                continue;
-            }
-            self.seen_at.insert(title.clone(), idle);
-            run_command(&["sh", "-c", SEEN_SCRIPT, "sh", &title], BTreeMap::new());
-        }
-    }
-
     fn refresh_sessions(&mut self) {
         if let Ok(snapshot) = get_session_list() {
             self.sessions = snapshot.live_sessions;
@@ -546,29 +435,15 @@ impl Sidebar {
         self.lines.clear();
         for s in &sessions {
             let header = self.lines.len();
-            self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle, 0));
+            self.lines.push(Line::Header(s.name.clone(), s.is_current_session, AttentionStatus::Idle));
             let mut session_status = AttentionStatus::Idle;
-            let mut ready_count = 0;
             let mut tabs = s.tabs.clone();
             tabs.sort_by_key(|t| t.position);
             for t in tabs {
                 let tab_panes = s.panes.panes.get(&t.position);
                 let (program, label, detail) = tab_label(&t, tab_panes, s.is_current_session);
-                let opencode_busy = tab_panes.is_some_and(|ps| {
-                    ps.iter().any(|p| {
-                        p.title
-                            .strip_prefix("OC | ")
-                            .is_some_and(|title| self.busy_titles.contains(&self.full_title(title)))
-                    })
-                });
-                let status = tab_status(&t, opencode_busy);
+                let status = tab_status(&t, tab_panes);
                 session_status = session_status.max(status);
-                let watching = s.is_current_session && t.active;
-                let ready = !watching
-                    && tab_panes.is_some_and(|ps| {
-                        ps.iter().any(|p| p.title.strip_prefix("OC | ").is_some_and(|title| self.is_ready(title)))
-                    });
-                ready_count += ready as usize;
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
                     session: s.name.clone(),
@@ -580,15 +455,13 @@ impl Sidebar {
                     is_current_session: s.is_current_session,
                     is_active_tab: t.active,
                     status,
-                    ready,
                 });
             }
             self.lines.push(Line::Footer(s.is_current_session));
             // The status badge only summarises sessions you can't see the tabs of at a glance.
             let status = if s.is_current_session { AttentionStatus::Idle } else { session_status };
-            self.lines[header] = Line::Header(s.name.clone(), s.is_current_session, status, ready_count);
+            self.lines[header] = Line::Header(s.name.clone(), s.is_current_session, status);
         }
-        self.mark_seen();
 
         let rank = |r: &Row| match r.status {
             AttentionStatus::NeedsYou => 0,
@@ -598,8 +471,7 @@ impl Sidebar {
         self.inbox_rows = (0..self.rows.len())
             .filter(|&i| {
                 let r = &self.rows[i];
-                r.ready
-                    || matches!(r.status, AttentionStatus::NeedsYou | AttentionStatus::Failed | AttentionStatus::Done)
+                matches!(r.status, AttentionStatus::NeedsYou | AttentionStatus::Failed | AttentionStatus::Done)
             })
             .collect();
         self.inbox_rows.sort_by_key(|&i| rank(&self.rows[i]));
@@ -621,7 +493,7 @@ impl Sidebar {
     fn render_inbox(&self, rows: usize, cols: usize) -> Vec<String> {
         let border = &self.frame_selected;
         let body = rows.saturating_sub(2);
-        let mut out = vec![render_header("inbox", true, AttentionStatus::Idle, 0, border, cols, self.ticks)];
+        let mut out = vec![render_header("inbox", true, AttentionStatus::Idle, border, cols, self.ticks)];
         if self.inbox_rows.is_empty() && body > 0 {
             let text = truncate("Nothing needs you", cols.saturating_sub(4));
             let pad = cols.saturating_sub(3 + text.chars().count());
@@ -991,11 +863,22 @@ fn icon_for(program: &str) -> (&'static str, u8, u8) {
     }
 }
 
-/// The opencode busy flag covers sessions started before zellij's attention tracking noticed them.
-fn tab_status(tab: &TabInfo, opencode_busy: bool) -> AttentionStatus {
-    let status = if tab.attention.muted { AttentionStatus::Idle } else { tab.attention.status };
+/// The most urgent of the tab's panes. TabInfo's own attention stays Idle while
+/// `tab_markers` is off, so it can't be relied on.
+fn tab_status(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> AttentionStatus {
+    let status = if tab.attention.muted {
+        AttentionStatus::Idle
+    } else {
+        panes
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_plugin && !p.attention.is_muted())
+            .map(|p| p.attention.status)
+            .max()
+            .unwrap_or(AttentionStatus::Idle)
+            .max(tab.attention.status)
+    };
     match status {
-        s if opencode_busy && s < AttentionStatus::Working => AttentionStatus::Working,
         // The tab you're looking at doesn't need to tell you it has new output.
         AttentionStatus::NewOutput | AttentionStatus::Quiet if tab.active => AttentionStatus::Idle,
         s => s,
@@ -1110,7 +993,7 @@ fn humanise(name: &str) -> String {
 fn render_hotkeys(mode: InputMode, hotkeys: &[(String, String)], border: &str, rows: usize, cols: usize) -> String {
     let width = hotkeys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     let title = humanise(&format!("{mode:?}"));
-    let mut out = vec![render_header(&title, true, AttentionStatus::Idle, 0, border, cols, 0)];
+    let mut out = vec![render_header(&title, true, AttentionStatus::Idle, border, cols, 0)];
     // Leave room for the footer.
     for (keys, label) in hotkeys.iter().take(rows.saturating_sub(2)) {
         // │ + space + keys + 2 spaces + label + padding + │
@@ -1132,28 +1015,22 @@ fn render_header(
     name: &str,
     current: bool,
     status: AttentionStatus,
-    ready: usize,
     border: &str,
     cols: usize,
     ticks: u32,
 ) -> String {
     let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
     let badge = badge(status, ticks);
-    let count = if ready > 0 { format!("[{ready}]") } else { String::new() };
-    // ╭ + space + name + space ... [space + count] [space + badge] + space + ╮
-    let count_len = if count.is_empty() { 0 } else { count.chars().count() + 1 };
-    let fixed = 4 + count_len + if badge.is_some() { 3 } else if count_len > 0 { 1 } else { 0 };
+    // ╭ + space + name + space ... [space + badge + space] + ╮
+    let fixed = 4 + if badge.is_some() { 3 } else { 0 };
     let name = truncate(name, cols.saturating_sub(fixed + 1));
     let dashes = cols.saturating_sub(fixed + name.chars().count());
     let badge = match badge {
         Some((mark, colour)) => format!(" {colour}{mark}{border} "),
         None => String::new(),
     };
-    let count = if count.is_empty() { count } else { format!(" {READY_FG}{count}{border}") };
-    // Without a badge the count needs its own trailing space before the corner.
-    let badge = if badge.is_empty() && !count.is_empty() { " ".to_string() } else { badge };
     format!(
-        "{border}╭ {style}{name}{RESET}{border} {}{count}{badge}╮{RESET}",
+        "{border}╭ {style}{name}{RESET}{border} {}{badge}╮{RESET}",
         "─".repeat(dashes)
     )
 }
@@ -1184,9 +1061,7 @@ fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, 
     let glyph = if working { SPINNER[ticks as usize % SPINNER.len()] } else { glyph };
     let chip = format!("{row_bg}\u{1b}[38;5;{glyph_fg}m {glyph} ");
     let detail_fg = "\u{1b}[38;5;247m";
-    let label_fg = if row.ready {
-        READY_FG
-    } else if under_cursor || highlighted {
+    let label_fg = if under_cursor || highlighted {
         "\u{1b}[1;38;5;255m"
     } else {
         "\u{1b}[38;5;250m"
