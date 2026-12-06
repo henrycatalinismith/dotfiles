@@ -16,6 +16,7 @@ pub enum Action {
     BlankSession,
     NewTab,
     CloseTab,
+    NewFloatingPane,
     CloseSession,
     SwitchSession(String),
     SwitchTab(usize),

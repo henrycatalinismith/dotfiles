@@ -121,6 +121,7 @@ keybinds clear-defaults=true {
       }
     }
     bind "Super d" { NewPane "right"; }
+    bind "Super p" { NewFloatingPane; }
     bind "Super Shift d" { NewPane "down"; }
     bind "Super Shift Enter" { ToggleFocusFullscreen; }
     bind "Super Alt left" { MoveFocus "left"; }

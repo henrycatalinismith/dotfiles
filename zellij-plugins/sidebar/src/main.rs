@@ -71,7 +71,6 @@ struct Sidebar {
     /// Pane height, whose last line holds the command palette button.
     height: usize,
     palette_hovered: bool,
-    floating_hovered: bool,
     view: View,
     inbox_hovered: bool,
     /// Rows in the inbox, most urgent first, and how far the box's contents are scrolled.
@@ -237,12 +236,11 @@ impl ZellijPlugin for Sidebar {
             let style = |hovered: bool| if hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
             let palette_colour = if self.view == View::Palette { ACTIVE_FG } else { "" };
             let palette = format!("{}{palette_colour}", style(self.palette_hovered));
-            let floating = style(self.floating_hovered);
             let inbox_colour = if self.view == View::Inbox { ACTIVE_FG } else { "" };
             let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
             let inbox_glyph = if self.inbox_rows.is_empty() { "\u{f0687}" } else { "\u{f1272}" };
             out.push(format!(
-                " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {inbox}{inbox_glyph}{RESET}"
+                " {palette}\u{f0633}{RESET} {inbox}{inbox_glyph}{RESET}"
             ));
         }
         print!("{}", out.join("\n"));
@@ -631,7 +629,6 @@ impl Sidebar {
     fn clear_hover(&mut self) {
         self.hovered = None;
         self.palette_hovered = false;
-        self.floating_hovered = false;
         self.inbox_hovered = false;
     }
 
@@ -688,6 +685,7 @@ impl Sidebar {
                     Item::new("Rename Session", "", true, Action::RenameSession),
                     Item::new("New Tab", "⌘T", false, Action::NewTab),
                     Item::new("Close Tab", "⌘W", false, Action::CloseTab),
+                    Item::new("New Floating Pane", "⌘P", false, Action::NewFloatingPane),
                     Item::new("Close Session", "", false, Action::CloseSession),
                 ];
                 if !self.palette.query.is_empty() {
@@ -776,6 +774,10 @@ impl Sidebar {
                 if logical::current(&self.current_tabs) != Some(name.as_str()) {
                     logical::switch_to(&self.current_tabs, &name);
                 }
+            }
+            Action::NewFloatingPane => {
+                let session = self.session_name.clone().unwrap_or_default();
+                run_command(&["sh", "-c", NEW_FLOATING_SCRIPT, "sh", &session], BTreeMap::new());
             }
             Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
             Action::ChangeSession | Action::NewSession | Action::RenameSession => {}
@@ -877,12 +879,8 @@ impl Sidebar {
         self.height > 0 && line == self.height as isize - 1 && col < 2
     }
 
-    fn is_floating_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && (2..4).contains(&col)
-    }
-
     fn is_inbox_button(&self, line: isize, col: usize) -> bool {
-        self.height > 0 && line == self.height as isize - 1 && (4..7).contains(&col)
+        self.height > 0 && line == self.height as isize - 1 && (2..5).contains(&col)
     }
 
     fn item_at(&self, line: isize) -> Option<usize> {
@@ -916,17 +914,14 @@ impl Sidebar {
         match mouse {
             Mouse::Hover(line, col) => {
                 let palette = self.is_palette_button(line, col);
-                let floating = self.is_floating_button(line, col);
                 let inbox = self.is_inbox_button(line, col);
-                let over_button = palette || floating || inbox;
+                let over_button = palette || inbox;
                 let hovered = if over_button || self.view == View::Palette { None } else { self.item_at(line) };
                 let changed = hovered != self.hovered
                     || palette != self.palette_hovered
-                    || floating != self.floating_hovered
                     || inbox != self.inbox_hovered;
                 self.hovered = hovered;
                 self.palette_hovered = palette;
-                self.floating_hovered = floating;
                 self.inbox_hovered = inbox;
                 changed
             }
@@ -934,11 +929,6 @@ impl Sidebar {
                 self.view = if self.view == View::Inbox { View::List } else { View::Inbox };
                 self.inbox_scroll = 0;
                 self.hovered = None;
-                true
-            }
-            Mouse::LeftClick(line, col) if self.is_floating_button(line, col) => {
-                let session = self.session_name.clone().unwrap_or_default();
-                run_command(&["sh", "-c", NEW_FLOATING_SCRIPT, "sh", &session], BTreeMap::new());
                 true
             }
             Mouse::LeftClick(line, col) if self.is_palette_button(line, col) => {
@@ -994,7 +984,7 @@ impl Sidebar {
         let len = self.palette_items().len();
         match mouse {
             Mouse::Hover(line, _) => {
-                let changed = self.palette_hovered || self.floating_hovered || self.inbox_hovered;
+                let changed = self.palette_hovered || self.inbox_hovered;
                 self.clear_hover();
                 match self.palette.item_at(line, len) {
                     Some(index) if index != self.palette.selected => {
