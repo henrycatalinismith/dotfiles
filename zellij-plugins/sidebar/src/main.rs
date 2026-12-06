@@ -3,6 +3,9 @@ use zellij_tile::prelude::*;
 
 #[path = "../../shared/logical.rs"]
 mod logical;
+mod palette;
+
+use palette::{Action, Input, Item, Page, Palette, Prompt, SessionSpec};
 
 const RESET: &str = "\u{1b}[0m";
 
@@ -23,6 +26,15 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const TICK: f64 = 0.1;
 /// Blue, like the working spinner.
 const ACTIVE_FG: &str = "\u{1b}[38;5;75m";
+
+#[derive(Default, PartialEq)]
+enum View {
+    #[default]
+    List,
+    /// One box listing the tabs that need you replaces the sessions.
+    Inbox,
+    Palette,
+}
 
 enum Line {
     Header(String, bool, AttentionStatus),
@@ -60,15 +72,16 @@ struct Sidebar {
     height: usize,
     palette_hovered: bool,
     floating_hovered: bool,
-    /// While on, one box listing the tabs that need you replaces the sessions.
-    inbox: bool,
+    view: View,
     inbox_hovered: bool,
     /// Rows in the inbox, most urgent first, and how far the box's contents are scrolled.
     inbox_rows: Vec<usize>,
     inbox_scroll: usize,
+    palette: Palette,
+    /// Session layouts for the palette's New Session page, and the $HOME they were read with.
+    specs: Vec<SessionSpec>,
+    home: String,
 }
-/// Same as the Super Shift p bind. Zellij.app's environment may not have Homebrew on PATH.
-const OPEN_PALETTE_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action launch-or-focus-plugin --floating --move-to-focused-tab file:~/.config/zellij/plugins/palette.wasm"#;
 /// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
 const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
 /// Appends a visit to the log the dashboard reads, keeping it short.
@@ -98,6 +111,8 @@ impl ZellijPlugin for Sidebar {
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
             PermissionType::RunCommands,
+            // Without it, the navigator's messages to other sidebars are silently dropped.
+            PermissionType::MessageAndLaunchOtherPlugins,
         ]);
         subscribe(&[
             EventType::TabUpdate,
@@ -107,6 +122,7 @@ impl ZellijPlugin for Sidebar {
             EventType::PermissionRequestResult,
             EventType::ModeUpdate,
             EventType::Timer,
+            EventType::RunCommandResult,
         ]);
     }
 
@@ -152,17 +168,27 @@ impl ZellijPlugin for Sidebar {
             }
             Event::PaneUpdate(panes) => {
                 let own_id = self.plugin_id;
+                let was_focused = self.focused;
                 self.focused = panes
                     .panes
                     .values()
                     .flatten()
                     .any(|p| p.is_plugin && p.is_focused && p.id == own_id);
+                // Like a floating palette, it goes away once you click elsewhere.
+                if was_focused && !self.focused && self.view == View::Palette {
+                    self.view = View::List;
+                }
                 self.close_tab_if_orphaned(&panes);
                 self.current_panes = panes;
                 self.rebuild();
                 self.record_visit();
                 true
             }
+            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
+                (self.home, self.specs) = palette::parse_specs(&String::from_utf8_lossy(&stdout));
+                self.view == View::Palette
+            }
+            Event::Key(key) if self.view == View::Palette => self.palette_key(key),
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             _ => false,
@@ -182,12 +208,15 @@ impl ZellijPlugin for Sidebar {
         let rows = rows.saturating_sub(1);
         self.cols = cols;
         let mut out = Vec::new();
-        if self.inbox {
+        if self.view == View::Palette {
+            let items = self.palette_items();
+            out = self.palette.render(&items, &self.frame_selected, rows, cols);
+        } else if self.view == View::Inbox {
             self.ensure_inbox_cursor_visible(rows);
             out = self.render_inbox(rows, cols);
         } else {
             self.ensure_cursor_visible(rows);
-            let frame = |current: bool| if current { &self.frame_selected } else { &self.frame_unselected };
+            let frame = |_current: bool| &self.frame_unselected;
             for line in self.lines.iter().skip(self.scroll).take(rows) {
                 out.push(match line {
                     Line::Footer(current) => render_footer(frame(*current), cols),
@@ -206,8 +235,10 @@ impl ZellijPlugin for Sidebar {
         if self.height > 0 {
             out.resize(rows, String::new());
             let style = |hovered: bool| if hovered { "\u{1b}[1m" } else { "\u{1b}[2m" };
-            let (palette, floating) = (style(self.palette_hovered), style(self.floating_hovered));
-            let inbox_colour = if self.inbox { ACTIVE_FG } else { "" };
+            let palette_colour = if self.view == View::Palette { ACTIVE_FG } else { "" };
+            let palette = format!("{}{palette_colour}", style(self.palette_hovered));
+            let floating = style(self.floating_hovered);
+            let inbox_colour = if self.view == View::Inbox { ACTIVE_FG } else { "" };
             let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
             let inbox_glyph = if self.inbox_rows.is_empty() { "\u{f0687}" } else { "\u{f1272}" };
             out.push(format!(
@@ -218,11 +249,16 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn pipe(&mut self, msg: PipeMessage) -> bool {
-        // Only the single navigator instance acts. With one instance per tab, each would
-        // react in turn as the previous one switched tabs, skipping ahead.
+        // The navigator picks which sidebar opens the palette: the one in the tab you're in.
         if !self.navigator {
+            if msg.name == "open-palette" && self.in_active_tab() {
+                self.open_palette();
+                return true;
+            }
             return false;
         }
+        // Otherwise only the single navigator instance acts. With one instance per tab, each
+        // would react in turn as the previous one switched tabs, skipping ahead.
         let Ok((focused, _)) = get_focused_pane_info() else {
             return false;
         };
@@ -257,6 +293,7 @@ impl ZellijPlugin for Sidebar {
                 let session = logical::fresh_name(&self.current_tabs);
                 logical::new_blank_tab(&session, None);
             }
+            "palette" => self.forward_palette(),
             name => {
                 if let Some(n) = name.strip_prefix("goto-").and_then(|n| n.parse::<usize>().ok()) {
                     self.goto(n);
@@ -598,20 +635,218 @@ impl Sidebar {
         self.inbox_hovered = false;
     }
 
+    /// Whether this sidebar is in the tab you're looking at.
+    fn in_active_tab(&self) -> bool {
+        let own_id = self.plugin_id;
+        let mine = self
+            .current_panes
+            .panes
+            .iter()
+            .find(|(_, ps)| ps.iter().any(|p| p.is_plugin && p.id == own_id))
+            .map(|(position, _)| *position);
+        mine.is_some() && mine == self.current_tabs.iter().find(|t| t.active).map(|t| t.position)
+    }
+
+    /// Asks the active tab's sidebar to open the palette. Tabs without one (the dashboard)
+    /// get nothing, where a keybind's MessagePlugin would launch a stray sidebar.
+    fn forward_palette(&self) {
+        let Some(position) = self.current_tabs.iter().find(|t| t.active).map(|t| t.position) else {
+            return;
+        };
+        let own_id = self.plugin_id;
+        let sidebar = self.current_panes.panes.get(&position).into_iter().flatten().find(|p| {
+            p.is_plugin && p.id != own_id && p.plugin_url.as_deref().is_some_and(|u| u.contains("sidebar.wasm"))
+        });
+        // By id: by URL, Zellij adds `caller_cwd` to the config, which then matches no sidebar.
+        if let Some(pane) = sidebar {
+            pipe_message_to_plugin(MessageToPlugin::new("open-palette").with_destination_plugin_id(pane.id));
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.view = View::Palette;
+        self.palette = Palette::default();
+        self.clear_hover();
+        focus_plugin_pane(self.plugin_id, false, false);
+        let mut ctx = BTreeMap::new();
+        ctx.insert("specs".to_string(), String::new());
+        run_command(&["sh", "-c", palette::SPECS_SCRIPT], ctx);
+    }
+
+    /// Back to the session list, handing focus back to the terminal before any tab switch.
+    fn close_palette(&mut self) {
+        self.view = View::List;
+        focus_previous_pane();
+    }
+
+    fn palette_items(&self) -> Vec<Item> {
+        let items = match self.palette.page {
+            Page::Root => {
+                let mut items = vec![
+                    Item::new("New Session", "", true, Action::NewSession),
+                    Item::new("Switch Session", "", true, Action::ChangeSession),
+                    Item::new("Rename Session", "", true, Action::RenameSession),
+                    Item::new("New Tab", "⌘T", false, Action::NewTab),
+                    Item::new("Close Tab", "⌘W", false, Action::CloseTab),
+                    Item::new("Close Session", "", false, Action::CloseSession),
+                ];
+                if !self.palette.query.is_empty() {
+                    items.extend(self.session_items());
+                    items.extend(self.rows.iter().map(|r| Item {
+                        title: r.label.clone(),
+                        detail: r.session.clone(),
+                        hint: "tab".into(),
+                        submenu: false,
+                        action: Action::SwitchTab(r.tab_position),
+                    }));
+                }
+                items
+            }
+            Page::Sessions => self.session_items(),
+            Page::NewSession => {
+                let mut items = vec![Item::new("Blank new session", "", false, Action::BlankSession)];
+                items.extend(
+                    self.specs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, spec)| Item::new(&spec.label, "", false, Action::StartSession(i))),
+                );
+                items
+            }
+        };
+        self.palette.filter(items)
+    }
+
+    fn session_items(&self) -> Vec<Item> {
+        let current = logical::current(&self.current_tabs);
+        logical::groups(&self.current_tabs)
+            .into_iter()
+            .map(|(name, tabs)| Item {
+                detail: format!(
+                    "{} tab{}{}",
+                    tabs.len(),
+                    if tabs.len() == 1 { "" } else { "s" },
+                    if current == Some(name.as_str()) { " · current" } else { "" }
+                ),
+                title: name.clone(),
+                hint: String::new(),
+                submenu: false,
+                action: Action::SwitchSession(name),
+            })
+            .collect()
+    }
+
+    fn run_palette(&mut self, action: Action) {
+        match action {
+            Action::ChangeSession => return self.palette.open_page(Page::Sessions),
+            Action::NewSession => return self.palette.open_page(Page::NewSession),
+            Action::RenameSession => {
+                let current = logical::current(&self.current_tabs).unwrap_or_default().to_string();
+                return self.palette.open_prompt(Prompt::RenameSession, current);
+            }
+            _ => {}
+        }
+        self.close_palette();
+        let active = self.current_tabs.iter().find(|t| t.active).map(|t| t.position);
+        match action {
+            Action::CloseSession => {
+                if let Some(session) = logical::current(&self.current_tabs).map(str::to_string) {
+                    self.close_session(&session);
+                }
+            }
+            Action::BlankSession => {
+                logical::new_blank_tab(&logical::fresh_name(&self.current_tabs), None);
+            }
+            Action::StartSession(i) => {
+                if let Some(spec) = self.specs.get(i) {
+                    logical::open_session(&self.current_tabs, &spec.label, &spec.layout, &spec.cwd, &self.home);
+                }
+            }
+            Action::NewTab => {
+                let session = self.session_for_new_tab();
+                logical::new_blank_tab(&session, self.focused_cwd().as_deref());
+            }
+            // close_tab keeps the last tab from closing the window.
+            Action::CloseTab => {
+                if let Some(position) = active {
+                    self.close_tab(position);
+                }
+            }
+            Action::SwitchSession(name) => {
+                if logical::current(&self.current_tabs) != Some(name.as_str()) {
+                    logical::switch_to(&self.current_tabs, &name);
+                }
+            }
+            Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
+            Action::ChangeSession | Action::NewSession | Action::RenameSession => {}
+        }
+    }
+
+    fn rename_session(&mut self) {
+        let value = logical::clean(self.palette.query.trim());
+        let Some(current) = logical::current(&self.current_tabs).map(str::to_string) else { return };
+        if value.is_empty() || (value != current && logical::exists(&self.current_tabs, &value)) {
+            return;
+        }
+        for t in self.current_tabs.iter().filter(|t| logical::session_of(&t.name) == current) {
+            rename_tab_with_id(t.tab_id as u64, logical::full_name(&value, Some(t.tab_id)));
+        }
+        self.close_palette();
+    }
+
+    fn palette_back(&mut self) {
+        if self.palette.prompt.is_some() {
+            self.palette.prompt = None;
+            self.palette.query.clear();
+        } else if self.palette.page != Page::Root {
+            self.palette.open_page(Page::Root);
+        } else {
+            self.close_palette();
+        }
+    }
+
+    fn palette_key(&mut self, key: KeyWithModifier) -> bool {
+        match self.palette.key(&key) {
+            Input::Ignored => return false,
+            Input::Edited => {}
+            Input::Back => self.palette_back(),
+            Input::Close => self.close_palette(),
+            Input::Move(delta) => {
+                let len = self.palette_items().len();
+                self.palette.move_selection(delta, len);
+            }
+            Input::OpenSubmenu => {
+                if let Some(item) = self.palette_items().get(self.palette.selected).filter(|i| i.submenu) {
+                    let action = item.action.clone();
+                    self.run_palette(action);
+                }
+            }
+            Input::Submit => {
+                if self.palette.prompt.is_some() {
+                    self.rename_session();
+                } else if let Some(item) = self.palette_items().get(self.palette.selected) {
+                    let action = item.action.clone();
+                    self.run_palette(action);
+                }
+            }
+        }
+        true
+    }
+
     fn handle_key(&mut self, key: KeyWithModifier) -> bool {
         if !key.has_no_modifiers() {
             return false;
         }
         self.clear_hover();
         match key.bare_key {
-            BareKey::Down | BareKey::Char('j') if self.inbox => {
+            BareKey::Down | BareKey::Char('j') if self.view == View::Inbox => {
                 let pos = self.inbox_rows.iter().position(|&i| i == self.cursor);
                 let next = pos.map_or(0, |p| (p + 1).min(self.inbox_rows.len().saturating_sub(1)));
                 if let Some(&i) = self.inbox_rows.get(next) {
                     self.cursor = i;
                 }
             }
-            BareKey::Up | BareKey::Char('k') if self.inbox => {
+            BareKey::Up | BareKey::Char('k') if self.view == View::Inbox => {
                 let pos = self.inbox_rows.iter().position(|&i| i == self.cursor);
                 if let Some(&i) = self.inbox_rows.get(pos.map_or(0, |p| p.saturating_sub(1))) {
                     self.cursor = i;
@@ -654,7 +889,7 @@ impl Sidebar {
         if self.height > 0 && line >= self.height as isize - 1 {
             return None;
         }
-        if self.inbox {
+        if self.view == View::Inbox {
             // Line 0 is the box's top edge, and the line above the buttons its bottom edge.
             if line < 1 || line as usize > self.inbox_body() {
                 return None;
@@ -674,12 +909,17 @@ impl Sidebar {
     }
 
     fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+        let above_buttons = self.height > 0 && mouse_line(&mouse).is_some_and(|l| l < self.height as isize - 1);
+        if self.view == View::Palette && above_buttons {
+            return self.palette_mouse(mouse);
+        }
         match mouse {
             Mouse::Hover(line, col) => {
                 let palette = self.is_palette_button(line, col);
                 let floating = self.is_floating_button(line, col);
                 let inbox = self.is_inbox_button(line, col);
-                let hovered = if palette || floating || inbox { None } else { self.item_at(line) };
+                let over_button = palette || floating || inbox;
+                let hovered = if over_button || self.view == View::Palette { None } else { self.item_at(line) };
                 let changed = hovered != self.hovered
                     || palette != self.palette_hovered
                     || floating != self.floating_hovered
@@ -691,7 +931,7 @@ impl Sidebar {
                 changed
             }
             Mouse::LeftClick(line, col) if self.is_inbox_button(line, col) => {
-                self.inbox = !self.inbox;
+                self.view = if self.view == View::Inbox { View::List } else { View::Inbox };
                 self.inbox_scroll = 0;
                 self.hovered = None;
                 true
@@ -702,10 +942,14 @@ impl Sidebar {
                 true
             }
             Mouse::LeftClick(line, col) if self.is_palette_button(line, col) => {
-                let session = self.session_name.clone().unwrap_or_default();
-                run_command(&["sh", "-c", OPEN_PALETTE_SCRIPT, "sh", &session], BTreeMap::new());
+                if self.view == View::Palette {
+                    self.close_palette();
+                } else {
+                    self.open_palette();
+                }
                 true
             }
+            _ if self.view == View::Palette => false,
             Mouse::LeftClick(line, col) => {
                 if let Some(i) = self.item_at(line) {
                     // The close button sits just inside the right border.
@@ -723,11 +967,11 @@ impl Sidebar {
                 }
                 false
             }
-            Mouse::ScrollUp(_) if self.inbox => {
+            Mouse::ScrollUp(_) if self.view == View::Inbox => {
                 self.inbox_scroll = self.inbox_scroll.saturating_sub(1);
                 true
             }
-            Mouse::ScrollDown(_) if self.inbox => {
+            Mouse::ScrollDown(_) if self.view == View::Inbox => {
                 self.inbox_scroll += 1;
                 self.clamp_inbox_scroll();
                 true
@@ -744,6 +988,48 @@ impl Sidebar {
             }
             _ => false,
         }
+    }
+
+    fn palette_mouse(&mut self, mouse: Mouse) -> bool {
+        let len = self.palette_items().len();
+        match mouse {
+            Mouse::Hover(line, _) => {
+                let changed = self.palette_hovered || self.floating_hovered || self.inbox_hovered;
+                self.clear_hover();
+                match self.palette.item_at(line, len) {
+                    Some(index) if index != self.palette.selected => {
+                        self.palette.selected = index;
+                        true
+                    }
+                    _ => changed,
+                }
+            }
+            Mouse::LeftClick(line, _) => {
+                let Some(index) = self.palette.item_at(line, len) else { return false };
+                self.palette.selected = index;
+                let action = self.palette_items()[index].action.clone();
+                self.run_palette(action);
+                true
+            }
+            Mouse::ScrollUp(_) => {
+                self.palette.move_selection(-1, len);
+                true
+            }
+            Mouse::ScrollDown(_) => {
+                self.palette.move_selection(1, len);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The line a mouse event is on. Scrolling has none, so count it as over the list.
+fn mouse_line(mouse: &Mouse) -> Option<isize> {
+    match mouse {
+        Mouse::Hover(line, _) | Mouse::LeftClick(line, _) | Mouse::RightClick(line, _) => Some(*line),
+        Mouse::ScrollUp(_) | Mouse::ScrollDown(_) => Some(0),
+        _ => None,
     }
 }
 
@@ -898,7 +1184,7 @@ fn fg_escape(colour: PaletteColor) -> String {
 }
 
 /// "╭ name ─────── ✓ ╮": the session name and badge sit in the top edge like a pane title.
-fn render_header(
+pub(crate) fn render_header(
     name: &str,
     current: bool,
     status: AttentionStatus,
@@ -981,7 +1267,7 @@ fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, 
     )
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }

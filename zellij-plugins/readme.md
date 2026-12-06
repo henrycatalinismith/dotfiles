@@ -1,12 +1,12 @@
 # zellij-plugins
 
-Three Zellij plugins, `sidebar`, `palette` and `dashboard`, that make Zellij feel like
+Two Zellij plugins, `sidebar` and `dashboard`, that make Zellij feel like
 [Rex](https://superlogical.com) (Superlogical's terminal multiplexer). Rex is
 the reference: when in doubt about how something should behave, do what Rex
 does.
 
 `build.sh` builds them all to wasm and installs them to
-`~/.config/zellij/plugins/{sidebar,palette,dashboard}.wasm`. chezmoi runs it
+`~/.config/zellij/plugins/{sidebar,dashboard}.wasm`. chezmoi runs it
 whenever the source changes (`.chezmoiscripts/run_onchange_after_build-zellij-plugins.sh.tmpl`).
 This directory is in `.chezmoiignore`, so the source itself isn't installed.
 
@@ -62,24 +62,28 @@ These are deliberate. Don't simplify them away.
   last program in a tab exits.
 - **⌘1–9 and ⌘{ / ⌘}** stay within the session you're in.
 - **The sidebar never shows a placeholder.** It draws as soon as it has data.
-- **The palette (⇧⌘P)** has Rex-style commands. "New Session" lists "Blank new
-  session" plus the session layouts in `~/.config/zellij/layouts`. Renaming a
-  session renames every tab's prefix.
+- **The palette (⇧⌘P, or the sidebar's first button)** takes over the sidebar
+  of the tab you're in, like the inbox does, rather than floating. It has
+  Rex-style commands. "New Session" lists "Blank new session" plus the session
+  layouts in `~/.config/zellij/layouts`. Renaming a session renames every tab's
+  prefix. Esc, running a command or clicking elsewhere puts the list back.
 
 ## How it fits together
 
 - **sidebar, one per tab**: from the layout templates in
   `dot_config/zellij/layouts/sidebar.kdl`. Draws the list and handles mouse and
   keys when focused. Also closes its tab once the last terminal in it exits.
+  Holds the command palette (`sidebar/src/palette.rs`) as one of its views.
 - **sidebar, `mode "navigator"`**: hidden, loaded from `load_plugins` in
   `config.kdl`. Receives `next`, `prev` (sidebar order), `tab-next`,
   `tab-prev`, `goto-1`…`goto-9` (within the session), `new-tab`,
   `new-opencode`, `new-session`, `close-tab`, `close-session` and `close-pane`
-  (⌘W: closes the focused pane, or the tab if it's the last one) from keybinds
-  and the palette. It also claims stray tabs. Only this one acts on messages:
+  (⌘W: closes the focused pane, or the tab if it's the last one) from
+  keybinds. It also claims stray tabs. ⇧⌘P sends it `palette`, which it
+  forwards as `open-palette` to the sidebar in the active tab by plugin id, so
+  the dashboard tab (no sidebar) gets nothing instead of a stray sidebar pane. Only this one acts on messages:
   with one instance per tab reacting, each would act in turn as the previous
   one switched tabs.
-- **palette**: floating, launched by ⇧⌘P.
 - **dashboard**: a full-tab list of the session layouts in
   `~/.config/zellij/layouts` (↑↓ / j k, Enter to open, Esc for a fresh
   session). It's the only tab of `layouts/dashboard.kdl`, which is Zellij's
@@ -88,9 +92,9 @@ These are deliberate. Don't simplify them away.
   layout's first `cwd "…"` line is the session's cwd, and `tab` lines must
   start their line so they can be rewritten.
 
-The plugin address and `mode "navigator"` must match exactly in three places
+The plugin address and `mode "navigator"` must match exactly in two places
 or messages silently go nowhere: `load_plugins` and the keybinds in
-`config.kdl`, and `send` in `palette/src/main.rs`.
+`config.kdl`.
 
 ## Gotchas
 
@@ -100,6 +104,12 @@ or messages silently go nowhere: `load_plugins` and the keybinds in
   to menu shortcuts need a full restart of Zellij.app.
 - **The permission grant** (cached) arrives 20–70ms after the first renders,
   but tab data arrives within ~2ms, so render on data, not on permission.
+- **Plugin-to-plugin messages need `MessageAndLaunchOtherPlugins`.** Without
+  that permission, Zellij drops them silently. Send them by plugin id: when
+  they're sent by URL, Zellij adds `caller_cwd` to the config, so they don't
+  match the per-tab sidebars. Adding a permission makes Zellij ask again, and
+  the hidden navigator can't show that prompt. Grant it from a visible sidebar,
+  or add it to `~/Library/Caches/org.Zellij-Contributors.Zellij/permissions.kdl`.
 - **The navigator never gets a `ModeUpdate`.** Work out the current session
   from the active tab's prefix.
 - **Blank tabs get their sidebar** from the `new_tab_template` of the layout

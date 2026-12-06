@@ -21,7 +21,7 @@ ui {
 }
 
 // One headless sidebar instance handles the tab keys below and Super w.
-// Its URL and mode must match the MessagePlugin binds below and the palette.
+// Its URL and mode must match the MessagePlugin binds below.
 load_plugins {
   "file:~/.config/zellij/plugins/sidebar.wasm" {
     mode "navigator"
@@ -142,10 +142,11 @@ keybinds clear-defaults=true {
         mode "navigator"
       }
     }
+    // Opens the palette in the sidebar of the tab you're in.
     bind "Super Shift p" {
-      LaunchOrFocusPlugin "file:~/.config/zellij/plugins/palette.wasm" {
-        floating true
-        move_to_focused_tab true
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "palette"
+        mode "navigator"
       }
     }
   }

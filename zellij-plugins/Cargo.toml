@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["sidebar", "palette", "dashboard"]
+members = ["sidebar", "dashboard"]
 
 [workspace.dependencies]
 zellij-tile = "0.46"
