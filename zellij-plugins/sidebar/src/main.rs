@@ -103,6 +103,7 @@ struct Sidebar {
     palette: Palette,
     /// Projects for the palette's New Project page.
     specs: Vec<ProjectSpec>,
+    home: String,
     /// Session templates for the New Session page.
     session_specs: Vec<SessionSpec>,
     /// A session waiting on the list of live sessions before it starts: the name to give
@@ -234,8 +235,13 @@ impl ZellijPlugin for Sidebar {
                 }
                 self.view == View::Palette
             }
+            Event::RunCommandResult(_, _, _, ctx) if ctx.contains_key("saved") => {
+                load_specs();
+                false
+            }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
-                (self.specs, self.session_specs) = palette::parse_specs(&String::from_utf8_lossy(&stdout));
+                (self.home, self.specs, self.session_specs) =
+                    palette::parse_specs(&String::from_utf8_lossy(&stdout));
                 self.view == View::Palette
             }
             Event::Key(key) if self.view == View::Palette => self.palette_key(key),
@@ -263,6 +269,12 @@ impl ZellijPlugin for Sidebar {
         let (title, mut out) = match self.view {
             View::Palette => {
                 let items = self.palette_items();
+                let name = logical::clean(&self.palette.query);
+                self.palette.overwrite = match self.palette.prompt {
+                    Some(Prompt::SaveProject) => self.specs.iter().any(|s| s.label == name),
+                    Some(Prompt::SaveSession) => self.session_specs.iter().any(|s| s.label == name),
+                    _ => false,
+                };
                 (Some(self.palette.title()), self.palette.render(&items, &border, body, cols))
             }
             View::Inbox => {
@@ -809,9 +821,7 @@ impl Sidebar {
         self.palette = Palette::default();
         self.clear_hover();
         focus_plugin_pane(self.plugin_id, false, false);
-        let mut ctx = BTreeMap::new();
-        ctx.insert("specs".to_string(), String::new());
-        run_command(&["sh", "-c", palette::SPECS_SCRIPT], ctx);
+        load_specs();
     }
 
     /// Back to the project list, handing focus back to the terminal before any tab switch.
@@ -859,6 +869,8 @@ impl Sidebar {
                     Item::new("New Session", "", true, Action::NewSession),
                     Item::new("Open Session", "", true, Action::OpenSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
+                    Item::new("Save Project", "", true, Action::SaveProject),
+                    Item::new("Save Session", "", true, Action::SaveSession),
                 ];
                 if !self.palette.query.is_empty() {
                     items.extend(self.project_items());
@@ -984,6 +996,14 @@ impl Sidebar {
                 let current = self.session_name.clone().unwrap_or_default();
                 return self.palette.open_prompt(Prompt::RenameSession, current);
             }
+            Action::SaveProject => {
+                let current = logical::current(&self.current_tabs).unwrap_or_default().to_string();
+                return self.palette.open_prompt(Prompt::SaveProject, current);
+            }
+            Action::SaveSession => {
+                let name = template_name(self.session_name.as_deref().unwrap_or_default());
+                return self.palette.open_prompt(Prompt::SaveSession, name);
+            }
             _ => {}
         }
         self.close_palette();
@@ -1037,6 +1057,8 @@ impl Sidebar {
             | Action::StartSession(_)
             | Action::RenameProject
             | Action::OpenSession
+            | Action::SaveProject
+            | Action::SaveSession
             | Action::RenameSession => {}
         }
         if self.dashboard {
@@ -1076,6 +1098,61 @@ impl Sidebar {
         } else {
             switch_session_with_layout(name.as_deref(), LayoutInfo::Stringified(layout), None);
         }
+    }
+
+    /// Saves a running project's tabs, as they are now, to projects/{name}.kdl.
+    fn save_project(&self, project: &str, name: &str) {
+        let cwd = self.project_cwd(project).unwrap_or_else(|| self.home.clone());
+        let tabs: Vec<kdl::KdlNode> = self
+            .rows
+            .iter()
+            .filter(|r| r.project == project)
+            .filter_map(|r| {
+                let (dump, _) = dump_session_layout_for_tab(r.tab_position).ok()?;
+                logical::saved_tab(&dump, &cwd, r.is_active_tab)
+            })
+            .collect();
+        if tabs.is_empty() {
+            return;
+        }
+        let shown = match cwd.strip_prefix(&self.home) {
+            Some(rest) if !self.home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+            _ => cwd.clone(),
+        };
+        write_config(&format!("projects/{name}.kdl"), &logical::project_file(&shown, &tabs));
+    }
+
+    fn save_project_prompt(&mut self) {
+        let name = logical::clean(&self.palette.query);
+        let Some(project) = logical::current(&self.current_tabs).map(str::to_string) else { return };
+        if name.is_empty() || !logical::exists(&self.current_tabs, &project) {
+            return;
+        }
+        self.save_project(&project, &name);
+        self.close_palette();
+    }
+
+    /// Saves the session's projects, in sidebar order, as a template. Projects without a
+    /// file of their own are saved too, so the template opens them all; existing project
+    /// files are left as they are.
+    fn save_session_prompt(&mut self) {
+        let name = logical::clean(&self.palette.query);
+        if name.is_empty() {
+            return;
+        }
+        let projects: Vec<String> = logical::groups(&self.current_tabs)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| logical::exists(&self.current_tabs, p))
+            .collect();
+        if projects.is_empty() {
+            return;
+        }
+        for p in projects.iter().filter(|p| !self.specs.iter().any(|s| &s.label == *p)) {
+            self.save_project(p, p);
+        }
+        write_config(&format!("sessions/{name}.kdl"), &logical::session_file(&projects));
+        self.close_palette();
     }
 
     fn rename_project(&mut self) {
@@ -1152,6 +1229,10 @@ impl Sidebar {
                     // A random name, from Zellij (or the dashboard session's own).
                     let checked = self.palette.checked.clone();
                     self.start_session(None, checked);
+                } else if self.palette.prompt == Some(Prompt::SaveProject) {
+                    self.save_project_prompt();
+                } else if self.palette.prompt == Some(Prompt::SaveSession) {
+                    self.save_session_prompt();
                 } else if self.palette.prompt == Some(Prompt::RenameSession) {
                     self.rename_session();
                 } else if self.palette.prompt.is_some() {
@@ -1363,6 +1444,28 @@ impl Sidebar {
 fn list_sessions(then: &str) {
     let ctx = BTreeMap::from([("sessions".to_string(), then.to_string())]);
     run_command(&["sh", "-c", LIST_SESSIONS_SCRIPT], ctx);
+}
+
+/// Rereads the project and session files.
+fn load_specs() {
+    let ctx = BTreeMap::from([("specs".to_string(), String::new())]);
+    run_command(&["sh", "-c", palette::SPECS_SCRIPT], ctx);
+}
+
+/// Writes a file under ~/.config/zellij. Plugins can't reach it through the filesystem.
+const SAVE_SCRIPT: &str = r#"f="$HOME/.config/zellij/$1"; mkdir -p "$(dirname "$f")" && printf '%s' "$2" > "$f""#;
+
+fn write_config(path: &str, content: &str) {
+    let ctx = BTreeMap::from([("saved".to_string(), path.to_string())]);
+    run_command(&["sh", "-c", SAVE_SCRIPT, "sh", path, content], ctx);
+}
+
+/// A session's name without the ` 2`, ` 3`… added to make it unique.
+fn template_name(session: &str) -> String {
+    match session.rsplit_once(' ') {
+        Some((base, n)) if !base.is_empty() && n.parse::<usize>().is_ok() => base.to_string(),
+        _ => session.to_string(),
+    }
 }
 
 /// The line a mouse event is on. Scrolling has none, so count it as over the list.

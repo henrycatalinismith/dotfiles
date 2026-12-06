@@ -31,6 +31,8 @@ pub enum Action {
     StartSession(usize),
     CustomSession,
     ToggleProject(usize),
+    SaveProject,
+    SaveSession,
 }
 
 /// A session template from ~/.config/zellij/sessions/*.kdl: projects to open, in order.
@@ -79,6 +81,8 @@ pub enum Page {
 pub enum Prompt {
     RenameProject,
     RenameSession,
+    SaveProject,
+    SaveSession,
 }
 
 /// What a key press asks the sidebar to do; text editing is handled here.
@@ -107,6 +111,8 @@ pub struct Palette {
     all_selected: bool,
     /// The Custom Session page's checked projects, as spec indices in the order checked.
     pub checked: Vec<usize>,
+    /// A save prompt's name is already taken by a file, which saving replaces.
+    pub overwrite: bool,
 }
 
 impl Palette {
@@ -241,6 +247,8 @@ impl Palette {
         match (self.prompt, self.page) {
             (Some(Prompt::RenameProject), _) => "rename project",
             (Some(Prompt::RenameSession), _) => "rename session",
+            (Some(Prompt::SaveProject), _) => "save project",
+            (Some(Prompt::SaveSession), _) => "save session",
             (_, Page::Projects) => "switch project",
             (_, Page::Sessions) => "switch session",
             (_, Page::NewProject) => "new project",
@@ -256,6 +264,8 @@ impl Palette {
         let placeholder = match (self.prompt, self.page) {
             (Some(Prompt::RenameProject), _) => "New project name",
             (Some(Prompt::RenameSession), _) => "New session name",
+            (Some(Prompt::SaveProject), _) => "Project name",
+            (Some(Prompt::SaveSession), _) => "Session name",
             (_, Page::Projects) => "Switch to project",
             (_, Page::Sessions) => "Switch to session",
             (_, Page::NewProject) => "Start project",
@@ -292,8 +302,13 @@ impl Palette {
 
         // The input and divider above.
         self.list_rows = rows.saturating_sub(2);
-        if self.prompt.is_some() {
-            let hint = truncate("Enter to rename · Esc to go back", inner.saturating_sub(1));
+        if let Some(prompt) = self.prompt {
+            let hint = match prompt {
+                Prompt::RenameProject | Prompt::RenameSession => "Enter to rename · Esc to go back",
+                _ if self.overwrite => "Enter to overwrite · Esc to go back",
+                _ => "Enter to save · Esc to go back",
+            };
+            let hint = truncate(hint, inner.saturating_sub(1));
             let len = 1 + hint.chars().count();
             out.push(side(format!(" \u{1b}[38;5;243m{hint}"), len));
         } else {
@@ -366,13 +381,13 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i64> {
 /// Takes $HOME, then each project's name and file, and each session template's. Files that
 /// don't parse are left out, and so are settings this doesn't know, so they can be added
 /// without breaking older plugins.
-pub fn parse_specs(out: &str) -> (Vec<ProjectSpec>, Vec<SessionSpec>) {
+pub fn parse_specs(out: &str) -> (String, Vec<ProjectSpec>, Vec<SessionSpec>) {
     let mut chunks = out.split("\u{1e}\n");
     let home = chunks.next().unwrap_or("").trim().to_string();
     let (sessions, projects): (Vec<&str>, Vec<&str>) = chunks.partition(|c| c.starts_with("session:"));
     let projects = projects.into_iter().filter_map(|c| parse_project(c, &home)).collect();
     let sessions = sessions.into_iter().filter_map(parse_session).collect();
-    (projects, sessions)
+    (home, projects, sessions)
 }
 
 /// The name, then the KDL, and the children of its top-level `node`.
@@ -418,7 +433,7 @@ mod tests {
     #[test]
     fn parses_projects_and_sessions() {
         let out = "/h\n\u{1e}\napp\n// App.\nproject {\n    cwd \"~/app\"\n    icon \"x\"\n    tab focus=true {\n        pane command=\"hx\"\n    }\n    tab\n}\n\u{1e}\nbroken\nproject {\n\u{1e}\nsession:work\nsession {\n    project \"app\"\n    focus \"app\"\n    project \"journal\"\n}\n";
-        let (specs, sessions) = parse_specs(out);
+        let (_, specs, sessions) = parse_specs(out);
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].label, "app");
         assert_eq!(specs[0].cwd, "/h/app");

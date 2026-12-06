@@ -193,10 +193,237 @@ pub fn unique_session_name(base: &str, live: &[String]) -> String {
         .unwrap()
 }
 
+fn prop(node: &KdlNode, key: &str) -> Option<String> {
+    node.get(key).and_then(|e| e.value().as_string()).map(str::to_string)
+}
+
+/// remove() compares identifiers with their source text, so it misses parsed ones.
+fn drop_props(node: &mut KdlNode, keys: &[&str]) {
+    node.entries_mut().retain(|e| !e.name().is_some_and(|n| keys.contains(&n.value())));
+}
+
+fn set_prop(node: &mut KdlNode, key: &str, value: String) {
+    drop_props(node, &[key]);
+    node.insert(key, value);
+}
+
+fn is_named(node: &KdlNode, name: &str) -> bool {
+    node.name().value() == name
+}
+
+/// `path` resolved against `base` if it's relative.
+fn absolute(path: &str, base: &str) -> String {
+    if path.starts_with('/') || base.is_empty() {
+        path.to_string()
+    } else {
+        format!("{}/{path}", base.trim_end_matches('/'))
+    }
+}
+
+/// `path` as a project file should give it: nothing if it's `base`, relative if it's inside.
+fn relative(path: &str, base: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    if path.trim_end_matches('/') == base {
+        return None;
+    }
+    Some(path.strip_prefix(&format!("{base}/")).unwrap_or(path).to_string())
+}
+
+/// Whether a dumped pane is a tab's sidebar.
+fn is_sidebar(pane: &KdlNode) -> bool {
+    pane.children().is_some_and(|c| {
+        c.nodes().iter().any(|n| is_named(n, "plugin") && prop(n, "location").is_some_and(|l| l.contains("sidebar.wasm")))
+    })
+}
+
+/// Tidies a dumped pane for a project file. Commands keep only the program's name, cwds
+/// become relative to the project, and the dump's own state (sizes of a lone pane aside)
+/// goes. A split left holding a single pane once the sidebar is gone becomes that pane.
+fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str) -> KdlNode {
+    drop_props(&mut pane, &["default_bg", "default_fg", "focus", "name"]);
+    if let Some(command) = prop(&pane, "command") {
+        let program = command.rsplit('/').next().unwrap_or(&command).to_string();
+        set_prop(&mut pane, "command", program);
+    }
+    match prop(&pane, "cwd").map(|c| absolute(&c, layout_cwd)).and_then(|c| relative(&c, project_cwd)) {
+        Some(cwd) => set_prop(&mut pane, "cwd", cwd),
+        None => drop_props(&mut pane, &["cwd"]),
+    }
+    if let Some(children) = pane.children_mut().as_mut() {
+        let nodes = std::mem::take(children.nodes_mut());
+        *children.nodes_mut() = nodes
+            .into_iter()
+            .filter(|n| !is_named(n, "args") && !is_named(n, "start_suspended") && !is_sidebar(n))
+            .map(|n| if is_named(&n, "pane") { saved_pane(n, layout_cwd, project_cwd) } else { n })
+            .collect();
+    }
+    let children: Vec<KdlNode> = pane.children().map(|c| c.nodes().to_vec()).unwrap_or_default();
+    if children.is_empty() {
+        *pane.children_mut() = None;
+    }
+    let only_split = pane.entries().iter().all(|e| e.name().is_some_and(|n| n.value() == "split_direction"));
+    if only_split && children.len() == 1 && is_named(&children[0], "pane") {
+        let mut inner = children[0].clone();
+        drop_props(&mut inner, &["size"]);
+        let size = pane.get("size").cloned();
+        if let Some(size) = size {
+            inner.entries_mut().push(size);
+        }
+        return inner;
+    }
+    pane
+}
+
+/// A tab from `dump_session_layout_for_tab`, as a project file's `tab` node.
+pub fn saved_tab(dump: &str, project_cwd: &str, focused: bool) -> Option<KdlNode> {
+    let doc: kdl::KdlDocument = dump.parse().ok()?;
+    let layout = doc.get("layout")?;
+    let layout_cwd = layout.children()?.get("cwd").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()).unwrap_or("").to_string();
+    let mut tab = layout.children()?.nodes().iter().find(|n| is_named(n, "tab"))?.clone();
+    drop_props(&mut tab, &["name", "focus", "hide_floating_panes"]);
+    let explicit = prop(&tab, "cwd").map(|c| absolute(&c, &layout_cwd));
+    let tab_cwd = explicit.clone().unwrap_or(layout_cwd);
+    drop_props(&mut tab, &["cwd"]);
+    if let Some(cwd) = explicit.and_then(|c| relative(&c, project_cwd)) {
+        tab.insert("cwd", cwd);
+    }
+    if let Some(children) = tab.children_mut().as_mut() {
+        let nodes = std::mem::take(children.nodes_mut());
+        *children.nodes_mut() = nodes
+            .into_iter()
+            .filter(|n| is_named(n, "pane") && !is_sidebar(n))
+            .map(|n| {
+                let mut pane = saved_pane(n, &tab_cwd, project_cwd);
+                drop_props(&mut pane, &["size"]);
+                pane
+            })
+            .collect();
+        // A tab holding one plain pane that's only a split is just that split.
+        let nodes = children.nodes_mut();
+        if nodes.len() == 1 && nodes[0].entries().is_empty() {
+            if let Some(inner) = nodes[0].children().map(|c| c.nodes().to_vec()) {
+                *nodes = inner;
+            }
+        }
+    }
+    if focused {
+        tab.insert("focus", true);
+    }
+    Some(tab)
+}
+
+/// A project file. `cwd` is written as given, so `~/…` stays readable.
+pub fn project_file(cwd: &str, tabs: &[KdlNode]) -> String {
+    let mut out = format!("project {{\n    cwd {}\n", kdl::KdlValue::String(cwd.to_string()));
+    for tab in tabs {
+        let mut tab = tab.clone();
+        tab.fmt();
+        for line in tab.to_string().trim().lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// A session template opening `projects` in order.
+pub fn session_file(projects: &[String]) -> String {
+    let mut out = String::from("session {\n");
+    for p in projects {
+        out.push_str(&format!("    project {}\n", kdl::KdlValue::String(p.clone())));
+    }
+    out.push_str("}\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kdl::KdlDocument;
+
+    const DUMP: &str = r##"layout {
+    cwd "/h"
+    tab name="home/0" focus=true hide_floating_panes=true {
+        pane split_direction="vertical" {
+            pane size=30 borderless=true {
+                plugin location="file:/h/.config/zellij/plugins/sidebar.wasm"
+            }
+            pane size="50%"
+            pane command="/opt/homebrew/bin/opencode" cwd="app/src" focus=true size="50%" {
+                args "-s" "ses_1"
+                start_suspended true
+            }
+        }
+    }
+    new_tab_template {
+        pane
+    }
+}"##;
+
+    #[test]
+    fn saves_a_split_tab() {
+        let tab = saved_tab(DUMP, "/h/app", true).unwrap();
+        let file = project_file("~/app", &[tab]);
+        assert_eq!(
+            file,
+            r#"project {
+    cwd "~/app"
+    tab focus=true {
+        pane split_direction="vertical" {
+            pane size="50%"
+            pane size="50%" command="opencode" cwd="src"
+        }
+    }
+}
+"#
+        );
+        let doc: KdlDocument = file.parse().unwrap();
+        assert!(doc.get("project").is_some());
+    }
+
+    #[test]
+    fn unwraps_a_lone_pane() {
+        let dump = r##"layout {
+    cwd "/h"
+    tab name="x/1" {
+        pane split_direction="vertical" {
+            pane command="hx" cwd="app" default_bg="#05181d" {
+                start_suspended true
+            }
+        }
+    }
+}"##;
+        let tab = saved_tab(dump, "/h/app", false).unwrap();
+        assert_eq!(project_file("~/app", &[tab]), "project {\n    cwd \"~/app\"\n    tab {\n        pane command=\"hx\"\n    }\n}\n");
+    }
+
+    #[test]
+    fn lifts_a_plain_split_into_the_tab() {
+        let dump = r#"layout {
+    cwd "/h/app"
+    tab name="x/1" {
+        pane split_direction="vertical" {
+            pane size=30 borderless=true {
+                plugin location="file:/h/.config/zellij/plugins/sidebar.wasm"
+            }
+            pane {
+                pane size="50%"
+                pane command="lazygit" size="50%"
+            }
+        }
+    }
+}"#;
+        let tab = saved_tab(dump, "/h/app", false).unwrap();
+        assert_eq!(
+            project_file("~/app", &[tab]),
+            "project {\n    cwd \"~/app\"\n    tab {\n        pane size=\"50%\"\n        pane size=\"50%\" command=\"lazygit\"\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn writes_session_files() {
+        assert_eq!(session_file(&["a".into(), "b c".into()]), "session {\n    project \"a\"\n    project \"b c\"\n}\n");
+    }
 
     fn tabs(kdl: &str) -> Vec<KdlNode> {
         let doc: KdlDocument = kdl.parse().unwrap();

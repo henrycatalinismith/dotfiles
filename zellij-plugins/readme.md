@@ -67,6 +67,18 @@ a session's projects that don't exist are skipped. `logical::session_layout`
 joins the projects' tabs into one layout with the sidebar templates. The first
 project's focused tab gets focus, and the navigator numbers the tabs as usual.
 A session is named after its template, or `work 2`, `work 3`… if that's taken.
+
+**Saving.** The palette's Save Project writes the current project to
+`projects/{name}.kdl`, and Save Session writes the session's projects, in
+sidebar order, to `sessions/{name}.kdl`. The name is asked for, prefilled, and
+the hint says when Enter will overwrite a file. Save Session also saves any
+project that has no file yet, and leaves existing ones alone. Tabs come from
+`dump_session_layout_for_tab`, tidied by `logical::saved_tab`: the sidebar
+goes, splits stay, commands keep only the program's name (no `args`), and pane
+`cwd`s become relative to the project's, which is the one most of its tabs are
+in. Zellij's dump leaves out the `cwd` of some command panes, so those open in
+the project's folder. Files are written with `run_command`, since plugins
+can't reach `~/.config` through the filesystem.
 - **The navigator keeps names right.** On every tab update it fixes any
   `{project}/…` tab whose id part is wrong, and puts tabs Zellij named itself
   (`Tab #N`, e.g. from `zellij action new-tab`) into the last project you were
