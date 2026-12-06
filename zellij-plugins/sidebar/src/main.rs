@@ -1374,6 +1374,7 @@ fn icon_for(program: &str) -> (&'static str, u8, u8) {
         "docker" | "lazydocker" => ("\u{f0868}", 33, 231),
         "kubectl" | "k9s" => ("\u{f10fe}", 26, 231),
         "htop" | "btop" | "top" => ("\u{f0128}", 160, 231),
+        "nethack" => ("\u{f0787}", 94, 231),
         _ => ("\u{f489}", 0, 250),
     }
 }
