@@ -68,6 +68,8 @@ struct Sidebar {
     last_project: Option<String>,
     /// Row under the mouse, which shows a close button.
     hovered: Option<usize>,
+    /// Header line (index into `lines`) whose new-opencode button is under the mouse.
+    hovered_header: Option<usize>,
     cols: usize,
     /// Pane height. The box's last lines hold a divider and the view buttons.
     height: usize,
@@ -220,9 +222,11 @@ impl ZellijPlugin for Sidebar {
                     .iter()
                     .skip(self.scroll)
                     .take(body)
-                    .map(|line| match line {
+                    .enumerate()
+                    .map(|(n, line)| match line {
                         Line::Header(name, current, status) => {
-                            render_header(name, *current, *status, &border, cols, self.ticks, '├', '┤')
+                            let button = Some(self.hovered_header == Some(self.scroll + n));
+                            render_header(name, *current, *status, button, &border, cols, self.ticks, '├', '┤')
                         }
                         Line::Item(i) => {
                             let under_cursor = self.focused && self.cursor == *i;
@@ -237,7 +241,7 @@ impl ZellijPlugin for Sidebar {
         };
         out.resize(body, blank);
         let top = match title {
-            Some(title) => render_header(title, true, AttentionStatus::Idle, &border, cols, 0, '╭', '╮'),
+            Some(title) => render_header(title, true, AttentionStatus::Idle, None, &border, cols, 0, '╭', '╮'),
             None => format!("{border}╭{}╮{RESET}", "─".repeat(inner)),
         };
         out.insert(0, top);
@@ -611,7 +615,49 @@ impl Sidebar {
 
     fn clear_hover(&mut self) {
         self.hovered = None;
+        self.hovered_header = None;
         self.hovered_button = None;
+    }
+
+    /// The project header (its index in `lines`, and the project) at a pane line, in the list view.
+    fn header_at(&self, line: isize) -> Option<(usize, String)> {
+        if self.view != View::List || line < 1 || line as usize > self.body_rows() {
+            return None;
+        }
+        let index = self.scroll + line as usize - 1;
+        match self.lines.get(index) {
+            Some(Line::Header(name, _, _)) => Some((index, name.clone())),
+            _ => None,
+        }
+    }
+
+    /// The new-opencode button sits 2 cells in from the right border.
+    fn on_header_button(&self, col: usize) -> bool {
+        col + 4 >= self.cols && col + 1 < self.cols
+    }
+
+    /// The directory most of the project's tabs are in, one vote per tab (its focused terminal,
+    /// else its first). Ties go to the active tab's directory, then to sidebar order.
+    fn project_cwd(&self, project: &str) -> Option<String> {
+        let mut votes: Vec<(String, usize, bool)> = Vec::new();
+        for row in self.rows.iter().filter(|r| r.project == project) {
+            let Some(panes) = self.current_panes.panes.get(&row.tab_position) else { continue };
+            let mut terminals = panes.iter().filter(|p| !p.is_plugin && !p.exited);
+            let Some(pane) = terminals.clone().find(|p| p.is_focused).or_else(|| terminals.next()) else {
+                continue;
+            };
+            let Ok(cwd) = get_pane_cwd(PaneId::Terminal(pane.id)) else { continue };
+            let cwd = cwd.display().to_string();
+            match votes.iter_mut().find(|(c, _, _)| *c == cwd) {
+                Some(vote) => {
+                    vote.1 += 1;
+                    vote.2 |= row.is_active_tab;
+                }
+                None => votes.push((cwd, 1, row.is_active_tab)),
+            }
+        }
+        // max_by_key keeps the last maximum, so walk backwards to let earlier tabs win ties.
+        votes.into_iter().rev().max_by_key(|(_, n, active)| (*n, *active)).map(|(cwd, _, _)| cwd)
     }
 
     /// Whether this sidebar is in the tab you're looking at.
@@ -908,9 +954,11 @@ impl Sidebar {
             Mouse::Hover(line, col) => {
                 let button = self.button_at(line, col);
                 let hovered = if button.is_some() || self.view == View::Palette { None } else { self.item_at(line) };
-                let changed = hovered != self.hovered || button != self.hovered_button;
+                let header = self.header_at(line).filter(|_| self.on_header_button(col)).map(|(i, _)| i);
+                let changed = hovered != self.hovered || button != self.hovered_button || header != self.hovered_header;
                 self.hovered = hovered;
                 self.hovered_button = button;
+                self.hovered_header = header;
                 changed
             }
             Mouse::LeftClick(line, col) if self.button_at(line, col).is_some() => {
@@ -923,6 +971,12 @@ impl Sidebar {
             }
             _ if self.view == View::Palette => false,
             Mouse::LeftClick(line, col) => {
+                if let Some((_, project)) = self.header_at(line).filter(|_| self.on_header_button(col)) {
+                    let cwd = self.project_cwd(&project);
+                    logical::new_opencode_tab(&project, cwd.as_deref());
+                    self.hovered_header = None;
+                    return true;
+                }
                 if let Some(i) = self.item_at(line) {
                     // The close button sits just inside the right border.
                     if col + 4 >= self.cols && col + 1 < self.cols {
@@ -1155,12 +1209,14 @@ fn fg_escape(colour: PaletteColor) -> String {
     }
 }
 
-/// "├ name ─────── ✓ ┤": the name and badge sit in a horizontal edge like a pane title.
+/// "├ name ─────── ✓ 󱙺 ┤": the name and badge sit in a horizontal edge like a pane title.
+/// `button` adds the new-opencode button, lit when it's `Some(true)` (hovered).
 #[allow(clippy::too_many_arguments)]
 fn render_header(
     name: &str,
     current: bool,
     status: AttentionStatus,
+    button: Option<bool>,
     border: &str,
     cols: usize,
     ticks: u32,
@@ -1170,15 +1226,22 @@ fn render_header(
     let style = if current { "\u{1b}[1;38;5;250m" } else { "\u{1b}[38;5;249m" };
     let badge = badge(status, ticks);
     // ├ + space + name + space ... [space + badge + space] + ┤
-    let fixed = 4 + if badge.is_some() { 3 } else { 0 };
+    // The button adds its glyph and a trailing space.
+    let button_width = if button.is_some() { 2 } else { 0 };
+    let fixed = 4 + if badge.is_some() { 3 } else { 0 } + button_width;
     let name = truncate(name, cols.saturating_sub(fixed + 1));
     let dashes = cols.saturating_sub(fixed + name.chars().count());
     let badge = match badge {
         Some((mark, colour)) => format!(" {colour}{mark}{border} "),
         None => String::new(),
     };
+    let button = match button {
+        Some(true) => format!("\u{1b}[1m{ACTIVE_FG}\u{f167a}{RESET}{border} "),
+        Some(false) => format!("\u{1b}[2m\u{f167a}{RESET}{border} "),
+        None => String::new(),
+    };
     format!(
-        "{border}{left} {style}{name}{RESET}{border} {}{badge}{right}{RESET}",
+        "{border}{left} {style}{name}{RESET}{border} {}{badge}{button}{right}{RESET}",
         "─".repeat(dashes)
     )
 }
