@@ -19,6 +19,10 @@ pub enum Action {
     NewFloatingPane,
     CloseProject,
     SwitchProject(String),
+    NewSession,
+    OpenSession,
+    RenameSession,
+    SwitchSession(String),
     SwitchTab(usize),
     StartProject(usize),
 }
@@ -52,11 +56,13 @@ pub enum Page {
     Root,
     Projects,
     NewProject,
+    Sessions,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Prompt {
     RenameProject,
+    RenameSession,
 }
 
 /// What a key press asks the sidebar to do; text editing is handled here.
@@ -204,7 +210,9 @@ impl Palette {
     pub fn title(&self) -> &'static str {
         match (self.prompt, self.page) {
             (Some(Prompt::RenameProject), _) => "rename project",
+            (Some(Prompt::RenameSession), _) => "rename session",
             (_, Page::Projects) => "switch project",
+            (_, Page::Sessions) => "switch session",
             (_, Page::NewProject) => "new project",
             _ => "command palette",
         }
@@ -215,7 +223,9 @@ impl Palette {
         let inner = cols.saturating_sub(2);
         let placeholder = match (self.prompt, self.page) {
             (Some(Prompt::RenameProject), _) => "New project name",
+            (Some(Prompt::RenameSession), _) => "New session name",
             (_, Page::Projects) => "Switch to project",
+            (_, Page::Sessions) => "Switch to session",
             (_, Page::NewProject) => "Start project",
             _ => "Search",
         };

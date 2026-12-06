@@ -143,6 +143,19 @@ keybinds clear-defaults=true {
         mode "navigator"
       }
     }
+    // Live sessions, in the order Zellij lists them, wrapping around.
+    bind "Super Shift Right" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "session-next"
+        mode "navigator"
+      }
+    }
+    bind "Super Shift Left" {
+      MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {
+        name "session-prev"
+        mode "navigator"
+      }
+    }
     // Opens the palette in the sidebar of the tab you're in.
     bind "Super Shift p" {
       MessagePlugin "file:~/.config/zellij/plugins/sidebar.wasm" {

@@ -29,6 +29,21 @@ const ACTIVE_FG: &str = "\u{1b}[38;5;75m";
 /// The view buttons, in the order they sit in the bottom row.
 const BUTTONS: [View; 3] = [View::List, View::Inbox, View::Palette];
 
+/// A button in the bottom row: a view, or a step to the previous or next session.
+#[derive(PartialEq, Clone, Copy)]
+enum Button {
+    View(View),
+    PrevSession,
+    NextSession,
+}
+
+/// Lists live sessions, one name per line. Zellij.app's environment may not have Homebrew on PATH.
+/// Zellij's SessionUpdate event only ever includes the current session, so ask the CLI.
+/// The first line is the session the command ran from, which the navigator can't otherwise tell.
+const LIST_SESSIONS_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; printf '%s\n' "$ZELLIJ_SESSION_NAME"; zellij list-sessions --short --no-formatting"#;
+/// Kills a session once its client has had a moment to switch away.
+const KILL_SESSION_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; (sleep 1; zellij kill-session "$1") >/dev/null 2>&1 &"#;
+
 #[derive(Default, PartialEq, Clone, Copy)]
 enum View {
     #[default]
@@ -76,8 +91,12 @@ struct Sidebar {
     /// Pane height. The box's last lines hold a divider and the view buttons.
     height: usize,
     view: View,
-    /// The view button under the mouse.
-    hovered_button: Option<View>,
+    /// The button under the mouse.
+    hovered_button: Option<Button>,
+    /// Live sessions, in the order Zellij reports them.
+    sessions: Vec<String>,
+    /// Tab IDs waiting to close until we know whether there's another session to go to.
+    closing: Vec<usize>,
     /// Rows in the inbox, most urgent first, and how far the box's contents are scrolled.
     inbox_rows: Vec<usize>,
     inbox_scroll: usize,
@@ -194,6 +213,22 @@ impl ZellijPlugin for Sidebar {
                 self.rebuild();
                 true
             }
+            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("sessions") => {
+                let stdout = String::from_utf8_lossy(&stdout);
+                let mut lines = stdout.lines().map(str::trim);
+                let own = lines.next().filter(|l| !l.is_empty());
+                if self.session_name.is_none() {
+                    self.session_name = own.map(str::to_string);
+                }
+                self.sessions = lines.filter(|l| !l.is_empty()).map(str::to_string).collect();
+                match ctx.get("sessions").map(String::as_str) {
+                    Some("next") => self.step_session(1),
+                    Some("prev") => self.step_session(-1),
+                    Some("leave") => self.leave_empty_session(),
+                    _ => {}
+                }
+                self.view == View::Palette
+            }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
                 (self.home, self.specs) = palette::parse_specs(&String::from_utf8_lossy(&stdout));
                 self.view == View::Palette
@@ -250,7 +285,7 @@ impl ZellijPlugin for Sidebar {
                         Line::Gap => blank.clone(),
                     })
                     .collect();
-                (None, out)
+                (self.session_name.as_deref(), out)
             }
         };
         out.resize(body, blank);
@@ -271,9 +306,18 @@ impl ZellijPlugin for Sidebar {
     fn pipe(&mut self, msg: PipeMessage) -> bool {
         // The navigator picks which sidebar opens the palette: the one in the tab you're in.
         if !self.navigator {
-            if msg.name == "open-palette" && self.in_active_tab() && !self.dashboard {
-                self.open_palette();
-                return true;
+            if !self.in_active_tab() {
+                return false;
+            }
+            match msg.name.as_str() {
+                "open-palette" if !self.dashboard => {
+                    self.open_palette();
+                    return true;
+                }
+                // Only this sidebar knows which session it's in.
+                "session-next" => list_sessions("next"),
+                "session-prev" => list_sessions("prev"),
+                _ => {}
             }
             return false;
         }
@@ -304,7 +348,8 @@ impl ZellijPlugin for Sidebar {
                 let project = self.project_for_new_tab();
                 logical::new_opencode_tab(&project, self.focused_cwd().as_deref());
             }
-            "palette" => self.forward_palette(),
+            "palette" => self.forward_to_sidebar("open-palette"),
+            "session-next" | "session-prev" => self.forward_to_sidebar(&msg.name),
             name => {
                 if let Some(n) = name.strip_prefix("goto-").and_then(|n| n.parse::<usize>().ok()) {
                     self.goto(n);
@@ -370,7 +415,8 @@ impl Sidebar {
             match sibling.or_else(|| self.next_project_first_row(&row.project)) {
                 Some(next) => switch_tab_to(next.tab_position as u32 + 1),
                 None => {
-                    new_tabs_with_layout(DASHBOARD_TAB);
+                    self.closing = vec![row.tab_id];
+                    return list_sessions("leave");
                 }
             }
         }
@@ -384,7 +430,8 @@ impl Sidebar {
             match self.next_project_first_row(project) {
                 Some(next) => switch_tab_to(next.tab_position as u32 + 1),
                 None => {
-                    new_tabs_with_layout(DASHBOARD_TAB);
+                    self.closing = tabs.iter().map(|r| r.tab_id).collect();
+                    return list_sessions("leave");
                 }
             }
         }
@@ -453,9 +500,8 @@ impl Sidebar {
         let current = logical::current(&self.current_tabs).map(str::to_string);
         for (project, tabs) in logical::groups(&self.current_tabs) {
             let is_current = current.as_deref() == Some(project.as_str());
-            if !self.lines.is_empty() {
-                self.lines.push(Line::Gap);
-            }
+            // Before the first project too, to set it apart from the session title.
+            self.lines.push(Line::Gap);
             let header = self.lines.len();
             self.lines.push(Line::Header(project.clone(), is_current, AttentionStatus::Idle));
             let mut project_status = AttentionStatus::Idle;
@@ -535,26 +581,70 @@ impl Sidebar {
         out
     }
 
-    /// One button per view, with the current view's lit.
+    /// The bottom row's buttons and the pane columns their glyphs sit in: the session arrows
+    /// at either end and the view buttons centred between them.
+    fn button_columns(&self) -> Vec<(usize, Button)> {
+        let inner = self.cols.saturating_sub(2);
+        let views = BUTTONS.len() * 3 - 2;
+        let start = 1 + inner.saturating_sub(views) / 2;
+        let mut out = vec![(2, Button::PrevSession)];
+        out.extend(BUTTONS.iter().enumerate().map(|(n, v)| (start + n * 3, Button::View(*v))));
+        out.push((self.cols.saturating_sub(3), Button::NextSession));
+        out
+    }
+
+    /// The view buttons, with the current view's lit, between the session arrows.
     fn render_buttons(&self, border: &str, cols: usize) -> String {
-        let buttons: String = BUTTONS
-            .iter()
-            .enumerate()
-            .map(|(n, view)| {
-                let glyph = match view {
-                    View::List => "\u{f03a}",
-                    View::Inbox if self.inbox_rows.is_empty() => "\u{f0687}",
-                    View::Inbox => "\u{f1272}",
-                    View::Palette => "\u{f0633}",
-                };
-                let weight = if self.hovered_button == Some(*view) { "\u{1b}[1m" } else { "\u{1b}[2m" };
-                let colour = if self.view == *view { ACTIVE_FG } else { "" };
-                let gap = if n == 0 { " " } else { "  " };
-                format!("{gap}{weight}{colour}{glyph}{RESET}")
-            })
-            .collect();
-        let pad = cols.saturating_sub(2 + BUTTONS.len() * 3 - 1);
-        format!("{border}│{RESET}{buttons}{}{border}│{RESET}", " ".repeat(pad))
+        let mut row = String::new();
+        let mut at = 1;
+        for (col, button) in self.button_columns() {
+            if col < at || col + 1 >= cols {
+                continue;
+            }
+            let glyph = match button {
+                Button::PrevSession => "\u{f0052}",
+                Button::NextSession => "\u{f0059}",
+                Button::View(View::List) => "\u{f03a}",
+                Button::View(View::Inbox) if self.inbox_rows.is_empty() => "\u{f0687}",
+                Button::View(View::Inbox) => "\u{f1272}",
+                Button::View(View::Palette) => "\u{f0633}",
+            };
+            let weight = if self.hovered_button == Some(button) { "\u{1b}[1m" } else { "\u{1b}[2m" };
+            let colour = if button == Button::View(self.view) { ACTIVE_FG } else { "" };
+            row.push_str(&format!("{}{weight}{colour}{glyph}{RESET}", " ".repeat(col - at)));
+            at = col + 1;
+        }
+        let pad = cols.saturating_sub(at + 1);
+        format!("{border}│{RESET}{row}{}{border}│{RESET}", " ".repeat(pad))
+    }
+
+    /// Switches to the next (or previous) live session, wrapping around.
+    fn step_session(&self, delta: isize) {
+        let len = self.sessions.len();
+        let Some(here) = self.sessions.iter().position(|s| Some(s) == self.session_name.as_ref()) else { return };
+        if len < 2 {
+            return;
+        }
+        let next = (here as isize + delta).rem_euclid(len as isize) as usize;
+        switch_session(Some(&self.sessions[next]));
+    }
+
+    /// The last tabs are going: go to the previous session and kill this one, or if it's the
+    /// only session, open the dashboard so closing the tabs doesn't close the window.
+    fn leave_empty_session(&mut self) {
+        let closing = std::mem::take(&mut self.closing);
+        let len = self.sessions.len();
+        let here = self.sessions.iter().position(|s| Some(s) == self.session_name.as_ref());
+        if let (Some(here), true) = (here, len > 1) {
+            let own = self.sessions[here].clone();
+            switch_session(Some(&self.sessions[(here + len - 1) % len]));
+            run_command(&["sh", "-c", KILL_SESSION_SCRIPT, "sh", &own], BTreeMap::new());
+            return;
+        }
+        new_tabs_with_layout(DASHBOARD_TAB);
+        for id in closing {
+            close_tab_with_id(id as u64);
+        }
     }
 
     /// Lines between the box's top edge and the divider above the buttons.
@@ -693,9 +783,9 @@ impl Sidebar {
         mine.is_some() && mine == self.current_tabs.iter().find(|t| t.active).map(|t| t.position)
     }
 
-    /// Asks the active tab's sidebar to open the palette. Tabs without one
-    /// get nothing, where a keybind's MessagePlugin would launch a stray sidebar.
-    fn forward_palette(&self) {
+    /// Passes a message on to the active tab's sidebar. Tabs without one get nothing,
+    /// where a keybind's MessagePlugin would launch a stray sidebar.
+    fn forward_to_sidebar(&self, name: &str) {
         let Some(position) = self.current_tabs.iter().find(|t| t.active).map(|t| t.position) else {
             return;
         };
@@ -705,7 +795,7 @@ impl Sidebar {
         });
         // By id: by URL, Zellij adds `caller_cwd` to the config, which then matches no sidebar.
         if let Some(pane) = sidebar {
-            pipe_message_to_plugin(MessageToPlugin::new("open-palette").with_destination_plugin_id(pane.id));
+            pipe_message_to_plugin(MessageToPlugin::new(name).with_destination_plugin_id(pane.id));
         }
     }
 
@@ -761,6 +851,9 @@ impl Sidebar {
                     Item::new("Close Tab", "⌘W", false, Action::CloseTab),
                     Item::new("New Floating Pane", "⌘P", false, Action::NewFloatingPane),
                     Item::new("Close Project", "", false, Action::CloseProject),
+                    Item::new("New Session", "", false, Action::NewSession),
+                    Item::new("Open Session", "", true, Action::OpenSession),
+                    Item::new("Rename Session", "", true, Action::RenameSession),
                 ];
                 if !self.palette.query.is_empty() {
                     items.extend(self.project_items());
@@ -775,6 +868,14 @@ impl Sidebar {
                 items
             }
             Page::Projects => self.project_items(),
+            Page::Sessions => self
+                .sessions
+                .iter()
+                .map(|s| {
+                    let current = if Some(s) == self.session_name.as_ref() { "current" } else { "" };
+                    Item::new(s, current, false, Action::SwitchSession(s.clone()))
+                })
+                .collect(),
             Page::NewProject => {
                 let mut items = vec![Item::new("Blank new project", "", false, Action::BlankProject)];
                 items.extend(
@@ -819,6 +920,14 @@ impl Sidebar {
                 let current = logical::current(&self.current_tabs).unwrap_or_default().to_string();
                 return self.palette.open_prompt(Prompt::RenameProject, current);
             }
+            Action::OpenSession => {
+                list_sessions("list");
+                return self.palette.open_page(Page::Sessions);
+            }
+            Action::RenameSession => {
+                let current = self.session_name.clone().unwrap_or_default();
+                return self.palette.open_prompt(Prompt::RenameSession, current);
+            }
             _ => {}
         }
         self.close_palette();
@@ -827,6 +936,12 @@ impl Sidebar {
             Action::CloseProject => {
                 if let Some(project) = logical::current(&self.current_tabs).map(str::to_string) {
                     self.close_project(&project);
+                }
+            }
+            Action::NewSession => switch_session(None),
+            Action::SwitchSession(name) => {
+                if self.session_name.as_deref() != Some(name.as_str()) {
+                    switch_session(Some(&name));
                 }
             }
             Action::BlankProject => {
@@ -858,7 +973,11 @@ impl Sidebar {
                 run_command(&["sh", "-c", NEW_FLOATING_SCRIPT, "sh", &session], BTreeMap::new());
             }
             Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
-            Action::ChangeProject | Action::NewProject | Action::RenameProject => {}
+            Action::ChangeProject
+            | Action::NewProject
+            | Action::RenameProject
+            | Action::OpenSession
+            | Action::RenameSession => {}
         }
         if self.dashboard {
             self.close_dashboard();
@@ -873,6 +992,19 @@ impl Sidebar {
         }
         for t in self.current_tabs.iter().filter(|t| logical::project_of(&t.name) == current) {
             rename_tab_with_id(t.tab_id as u64, logical::full_name(&value, Some(t.tab_id)));
+        }
+        self.close_palette();
+    }
+
+    fn rename_session(&mut self) {
+        let value = self.palette.query.trim().to_string();
+        let taken = self.session_name.as_ref() != Some(&value) && self.sessions.contains(&value);
+        if value.is_empty() || taken {
+            return;
+        }
+        if self.session_name.as_deref() != Some(value.as_str()) {
+            rename_session(&value);
+            self.session_name = Some(value);
         }
         self.close_palette();
     }
@@ -915,7 +1047,9 @@ impl Sidebar {
                 }
             }
             Input::Submit => {
-                if self.palette.prompt.is_some() {
+                if self.palette.prompt == Some(Prompt::RenameSession) {
+                    self.rename_session();
+                } else if self.palette.prompt.is_some() {
                     self.rename_project();
                 } else if let Some(item) = self.palette_items().get(self.palette.selected) {
                     let action = item.action.clone();
@@ -966,12 +1100,12 @@ impl Sidebar {
         true
     }
 
-    /// The view button at a pane position. Glyphs sit at columns 2, 5 and 8.
-    fn button_at(&self, line: isize, col: usize) -> Option<View> {
-        if self.dashboard || self.height < 4 || line != self.height as isize - 2 || col < 1 {
+    /// The button at a pane position: its glyph or the cell either side.
+    fn button_at(&self, line: isize, col: usize) -> Option<Button> {
+        if self.dashboard || self.height < 4 || line != self.height as isize - 2 {
             return None;
         }
-        BUTTONS.get((col - 1) / 3).copied()
+        self.button_columns().into_iter().find(|(c, _)| col + 1 >= *c && col <= c + 1).map(|(_, b)| b)
     }
 
     /// Line 0 is the box's top edge; the body runs from line 1.
@@ -1024,14 +1158,21 @@ impl Sidebar {
                 self.hovered_header = header;
                 changed
             }
-            Mouse::LeftClick(line, col) if self.button_at(line, col).is_some() => {
-                let view = self.button_at(line, col).unwrap_or_default();
-                if view == self.view {
-                    return false;
+            Mouse::LeftClick(line, col) if self.button_at(line, col).is_some() => match self.button_at(line, col) {
+                Some(Button::PrevSession) => {
+                    list_sessions("prev");
+                    false
                 }
-                self.show_view(view);
-                true
-            }
+                Some(Button::NextSession) => {
+                    list_sessions("next");
+                    false
+                }
+                Some(Button::View(view)) if view != self.view => {
+                    self.show_view(view);
+                    true
+                }
+                _ => false,
+            },
             _ if self.view == View::Palette => false,
             Mouse::LeftClick(line, col) => {
                 if let Some((_, project)) = self.header_at(line).filter(|_| self.on_header_button(col)) {
@@ -1111,6 +1252,12 @@ impl Sidebar {
             _ => false,
         }
     }
+}
+
+/// Refreshes `sessions`, then steps to the next or previous one if `then` says to.
+fn list_sessions(then: &str) {
+    let ctx = BTreeMap::from([("sessions".to_string(), then.to_string())]);
+    run_command(&["sh", "-c", LIST_SESSIONS_SCRIPT], ctx);
 }
 
 /// The line a mouse event is on. Scrolling has none, so count it as over the list.
