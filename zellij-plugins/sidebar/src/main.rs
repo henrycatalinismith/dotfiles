@@ -82,6 +82,12 @@ struct Sidebar {
     floating_hovered: bool,
     lock_hovered: bool,
     locked: bool,
+    /// While on, one box listing the tabs that need you replaces the sessions.
+    inbox: bool,
+    inbox_hovered: bool,
+    /// Rows in the inbox, most urgent first, and how far the box's contents are scrolled.
+    inbox_rows: Vec<usize>,
+    inbox_scroll: usize,
     /// While in a mode other than Normal or Locked, its name and hotkeys replace the list.
     hotkeys: Option<(InputMode, Vec<(String, String)>)>,
 }
@@ -257,23 +263,28 @@ impl ZellijPlugin for Sidebar {
             return;
         }
         let rows = rows.saturating_sub(1);
-        self.ensure_cursor_visible(rows);
         self.cols = cols;
         let mut out = Vec::new();
-        let frame = |current: bool| if current { &self.frame_selected } else { &self.frame_unselected };
-        for line in self.lines.iter().skip(self.scroll).take(rows) {
-            out.push(match line {
-                Line::Footer(current) => render_footer(frame(*current), cols),
-                Line::Header(name, current, status, ready) => {
-                    render_header(name, *current, *status, *ready, frame(*current), cols, self.ticks)
-                }
-                Line::Item(i) => {
-                    let row = &self.rows[*i];
-                    let under_cursor = self.focused && self.cursor == *i;
-                    let hovered = self.hovered == Some(*i);
-                    render_item(row, under_cursor, hovered, frame(row.is_current_session), cols, self.ticks)
-                }
-            });
+        if self.inbox {
+            self.ensure_inbox_cursor_visible(rows);
+            out = self.render_inbox(rows, cols);
+        } else {
+            self.ensure_cursor_visible(rows);
+            let frame = |current: bool| if current { &self.frame_selected } else { &self.frame_unselected };
+            for line in self.lines.iter().skip(self.scroll).take(rows) {
+                out.push(match line {
+                    Line::Footer(current) => render_footer(frame(*current), cols),
+                    Line::Header(name, current, status, ready) => {
+                        render_header(name, *current, *status, *ready, frame(*current), cols, self.ticks)
+                    }
+                    Line::Item(i) => {
+                        let row = &self.rows[*i];
+                        let under_cursor = self.focused && self.cursor == *i;
+                        let hovered = self.hovered == Some(*i);
+                        render_item(row, under_cursor, hovered, frame(row.is_current_session), cols, self.ticks)
+                    }
+                });
+            }
         }
         if self.height > 0 {
             out.resize(rows, String::new());
@@ -282,7 +293,11 @@ impl ZellijPlugin for Sidebar {
             let (lock_glyph, lock_colour) =
                 if self.locked { ("\u{f023}", "\u{1b}[38;5;203m") } else { ("\u{f09c}", "") };
             let lock = format!("{}{lock_colour}", style(self.lock_hovered));
-            out.push(format!(" {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET}"));
+            let inbox_colour = if self.inbox { READY_FG } else { "" };
+            let inbox = format!("{}{inbox_colour}", style(self.inbox_hovered));
+            out.push(format!(
+                " {palette}\u{f0633}{RESET} {floating}\u{f067}{RESET} {lock}{lock_glyph}{RESET} {inbox}\u{f0687}{RESET}"
+            ));
         }
         print!("{}", out.join("\n"));
     }
@@ -575,6 +590,20 @@ impl Sidebar {
         }
         self.mark_seen();
 
+        let rank = |r: &Row| match r.status {
+            AttentionStatus::NeedsYou => 0,
+            AttentionStatus::Failed => 1,
+            _ => 2,
+        };
+        self.inbox_rows = (0..self.rows.len())
+            .filter(|&i| {
+                let r = &self.rows[i];
+                r.ready
+                    || matches!(r.status, AttentionStatus::NeedsYou | AttentionStatus::Failed | AttentionStatus::Done)
+            })
+            .collect();
+        self.inbox_rows.sort_by_key(|&i| rank(&self.rows[i]));
+
         let keep = previous.and_then(|p| {
             self.rows.iter().position(|r| (r.session.clone(), r.tab_position) == p)
         });
@@ -586,6 +615,56 @@ impl Sidebar {
                 .position(|r| r.is_current_session && r.is_active_tab)
                 .unwrap_or(0),
         };
+    }
+
+    /// The inbox box fills `rows`; its contents scroll between the fixed top and bottom edges.
+    fn render_inbox(&self, rows: usize, cols: usize) -> Vec<String> {
+        let border = &self.frame_selected;
+        let body = rows.saturating_sub(2);
+        let mut out = vec![render_header("inbox", true, AttentionStatus::Idle, 0, border, cols, self.ticks)];
+        if self.inbox_rows.is_empty() && body > 0 {
+            let text = truncate("Nothing needs you", cols.saturating_sub(4));
+            let pad = cols.saturating_sub(3 + text.chars().count());
+            out.push(format!("{border}│{RESET} \u{1b}[2m{text}{RESET}{}{border}│{RESET}", " ".repeat(pad)));
+        }
+        for &i in self.inbox_rows.iter().skip(self.inbox_scroll).take(body) {
+            // Rows from every session share the box, so say which session each is from.
+            let mut row = self.rows[i].clone();
+            row.detail = row.session.clone();
+            let under_cursor = self.focused && self.cursor == i;
+            let hovered = self.hovered == Some(i);
+            out.push(render_item(&row, under_cursor, hovered, border, cols, self.ticks));
+        }
+        let blank = format!("{border}│{RESET}{}{border}│{RESET}", " ".repeat(cols.saturating_sub(2)));
+        out.resize(rows.saturating_sub(1).max(1), blank);
+        if rows >= 2 {
+            out.push(render_footer(border, cols));
+        }
+        out.truncate(rows);
+        out
+    }
+
+    fn inbox_body(&self) -> usize {
+        self.height.saturating_sub(3)
+    }
+
+    fn clamp_inbox_scroll(&mut self) {
+        let max = self.inbox_rows.len().saturating_sub(self.inbox_body());
+        self.inbox_scroll = self.inbox_scroll.min(max);
+    }
+
+    fn ensure_inbox_cursor_visible(&mut self, rows: usize) {
+        let body = rows.saturating_sub(2);
+        self.clamp_inbox_scroll();
+        let Some(pos) = self.inbox_rows.iter().position(|&i| i == self.cursor) else { return };
+        if !self.focused {
+            return;
+        }
+        if pos < self.inbox_scroll {
+            self.inbox_scroll = pos;
+        } else if body > 0 && pos >= self.inbox_scroll + body {
+            self.inbox_scroll = pos + 1 - body;
+        }
     }
 
     fn ensure_cursor_visible(&mut self, rows: usize) {
@@ -637,6 +716,19 @@ impl Sidebar {
             return false;
         }
         match key.bare_key {
+            BareKey::Down | BareKey::Char('j') if self.inbox => {
+                let pos = self.inbox_rows.iter().position(|&i| i == self.cursor);
+                let next = pos.map_or(0, |p| (p + 1).min(self.inbox_rows.len().saturating_sub(1)));
+                if let Some(&i) = self.inbox_rows.get(next) {
+                    self.cursor = i;
+                }
+            }
+            BareKey::Up | BareKey::Char('k') if self.inbox => {
+                let pos = self.inbox_rows.iter().position(|&i| i == self.cursor);
+                if let Some(&i) = self.inbox_rows.get(pos.map_or(0, |p| p.saturating_sub(1))) {
+                    self.cursor = i;
+                }
+            }
             BareKey::Down | BareKey::Char('j') => {
                 if self.cursor + 1 < self.rows.len() {
                     self.cursor += 1;
@@ -674,9 +766,20 @@ impl Sidebar {
         self.height > 0 && line == self.height as isize - 1 && (2..4).contains(&col)
     }
 
+    fn is_inbox_button(&self, line: isize, col: usize) -> bool {
+        self.height > 0 && line == self.height as isize - 1 && (6..9).contains(&col)
+    }
+
     fn item_at(&self, line: isize) -> Option<usize> {
         if self.height > 0 && line >= self.height as isize - 1 {
             return None;
+        }
+        if self.inbox {
+            // Line 0 is the box's top edge, and the line above the buttons its bottom edge.
+            if line < 1 || line as usize > self.inbox_body() {
+                return None;
+            }
+            return self.inbox_rows.get(self.inbox_scroll + line as usize - 1).copied();
         }
         match self.lines.get(self.scroll + line.max(0) as usize) {
             Some(Line::Item(i)) => Some(*i),
@@ -703,16 +806,25 @@ impl Sidebar {
                 let palette = self.is_palette_button(line, col);
                 let floating = self.is_floating_button(line, col);
                 let lock = self.is_lock_button(line, col);
-                let hovered = if palette || floating || lock { None } else { self.item_at(line) };
+                let inbox = self.is_inbox_button(line, col);
+                let hovered = if palette || floating || lock || inbox { None } else { self.item_at(line) };
                 let changed = hovered != self.hovered
                     || palette != self.palette_hovered
                     || floating != self.floating_hovered
-                    || lock != self.lock_hovered;
+                    || lock != self.lock_hovered
+                    || inbox != self.inbox_hovered;
                 self.hovered = hovered;
                 self.palette_hovered = palette;
                 self.floating_hovered = floating;
                 self.lock_hovered = lock;
+                self.inbox_hovered = inbox;
                 changed
+            }
+            Mouse::LeftClick(line, col) if self.is_inbox_button(line, col) => {
+                self.inbox = !self.inbox;
+                self.inbox_scroll = 0;
+                self.hovered = None;
+                true
             }
             Mouse::LeftClick(line, col) if self.is_lock_button(line, col) => {
                 let mode = if self.locked { InputMode::Normal } else { InputMode::Locked };
@@ -745,6 +857,15 @@ impl Sidebar {
                     return true;
                 }
                 false
+            }
+            Mouse::ScrollUp(_) if self.inbox => {
+                self.inbox_scroll = self.inbox_scroll.saturating_sub(1);
+                true
+            }
+            Mouse::ScrollDown(_) if self.inbox => {
+                self.inbox_scroll += 1;
+                self.clamp_inbox_scroll();
+                true
             }
             Mouse::ScrollUp(_) => {
                 self.scroll = self.scroll.saturating_sub(1);
@@ -885,9 +1006,9 @@ fn tab_status(tab: &TabInfo, opencode_busy: bool) -> AttentionStatus {
 fn badge(status: AttentionStatus, ticks: u32) -> Option<(&'static str, &'static str)> {
     match status {
         AttentionStatus::Working => Some((SPINNER[ticks as usize % SPINNER.len()], "\u{1b}[38;5;75m")),
-        AttentionStatus::NeedsYou => Some(("●", "\u{1b}[38;5;214m")),
-        AttentionStatus::Failed => Some(("✗", "\u{1b}[38;5;203m")),
-        AttentionStatus::Done => Some(("✓", "\u{1b}[38;5;114m")),
+        AttentionStatus::NeedsYou => Some(("\u{f128}", "\u{1b}[38;5;214m")),
+        AttentionStatus::Failed => Some(("\u{f06c9}", "\u{1b}[38;5;203m")),
+        AttentionStatus::Done => Some(("\u{f0e1e}", "\u{1b}[38;5;114m")),
         AttentionStatus::NewOutput => Some(("•", "\u{1b}[38;5;245m")),
         AttentionStatus::Quiet | AttentionStatus::Idle => None,
     }
