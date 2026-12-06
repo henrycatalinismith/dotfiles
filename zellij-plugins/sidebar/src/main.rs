@@ -172,6 +172,12 @@ impl ZellijPlugin for Sidebar {
                 true
             }
             Event::TabUpdate(tabs) => {
+                // Zellij sends no mouse-leave event, so a tab switch from the keyboard would
+                // otherwise leave the last hovered row showing its close button.
+                let active = |tabs: &[TabInfo]| tabs.iter().find(|t| t.active).map(|t| t.position);
+                if active(&tabs) != active(&self.current_tabs) {
+                    self.clear_hover();
+                }
                 self.current_tabs = tabs;
                 self.rebuild();
                 true
@@ -443,7 +449,12 @@ impl Sidebar {
             for t in tabs {
                 let tab_panes = s.panes.panes.get(&t.position);
                 let (program, label, detail) = tab_label(&t, tab_panes, s.is_current_session);
-                let status = tab_status(&t, tab_panes);
+                let status = match tab_status(&t, tab_panes) {
+                    // lazygit redraws in the background (auto-refresh, losing focus), which
+                    // isn't output worth flagging.
+                    AttentionStatus::NewOutput if program == "lazygit" => AttentionStatus::Idle,
+                    s => s,
+                };
                 session_status = session_status.max(status);
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
@@ -584,10 +595,19 @@ impl Sidebar {
         }
     }
 
+    fn clear_hover(&mut self) {
+        self.hovered = None;
+        self.palette_hovered = false;
+        self.floating_hovered = false;
+        self.lock_hovered = false;
+        self.inbox_hovered = false;
+    }
+
     fn handle_key(&mut self, key: KeyWithModifier) -> bool {
         if !key.has_no_modifiers() {
             return false;
         }
+        self.clear_hover();
         match key.bare_key {
             BareKey::Down | BareKey::Char('j') if self.inbox => {
                 let pos = self.inbox_rows.iter().position(|&i| i == self.cursor);
