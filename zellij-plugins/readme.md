@@ -1,9 +1,15 @@
 # zellij-plugins
 
-A Zellij plugin, `sidebar`, that makes Zellij feel like
-[Rex](https://superlogical.com) (Superlogical's terminal multiplexer). Rex is
-the reference: when in doubt about how something should behave, do what Rex
-does.
+A Zellij plugin, `sidebar`, that turns one Zellij session into a workspace
+for running many projects and agents side by side. It started out as a copy
+of [Rex](https://superlogical.com) (Superlogical's terminal multiplexer) and
+still borrows its look and keybindings, but it has gone further. What Rex
+calls sessions are projects here: groups of tabs that all live in one Zellij
+session, so every tab's status stays live and switching between them is
+instant. It's built for heavier multitasking and agent orchestration than
+Rex handles comfortably. Rex is still a good source of ideas for small UX
+details, but the rules below come first, and so do multitasking and agent
+workflows.
 
 `build.sh` builds it to wasm and installs it to
 `~/.config/zellij/plugins/sidebar.wasm`. chezmoi runs it
@@ -65,7 +71,7 @@ These are deliberate. Don't simplify them away.
 - **The sidebar never shows a placeholder.** It draws as soon as it has data.
 - **The palette (⇧⌘P, or the sidebar's first button)** takes over the sidebar
   of the tab you're in, like the inbox does, rather than floating. It has
-  Rex-style commands. "New Project" lists "Blank new project" plus the project
+  commands modelled on Rex's. "New Project" lists "Blank new project" plus the project
   layouts in `~/.config/zellij/layouts`. Renaming a project renames every tab's
   prefix. Esc, running a command or clicking elsewhere puts the list back.
 
