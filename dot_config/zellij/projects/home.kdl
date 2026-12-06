@@ -1,0 +1,6 @@
+project {
+    cwd "~"
+    tab {
+        pane
+    }
+}

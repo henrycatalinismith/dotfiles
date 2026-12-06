@@ -4,6 +4,7 @@
 //! (the dashboard) count as a project of their own.
 #![allow(dead_code)]
 
+use kdl::KdlNode;
 use zellij_tile::prelude::*;
 
 pub const SEP: char = '/';
@@ -111,40 +112,131 @@ pub fn new_opencode_tab(project: &str, cwd: Option<&str>) {
     number(project, ids);
 }
 
-/// Switches to a project if it's running, or opens a project layout's tabs as that project.
-pub fn open_project(tabs: &[TabInfo], project: &str, layout: &str, cwd: &str, home: &str) {
+/// Switches to a project if it's running, or opens its tabs as that project.
+pub fn open_project(tabs: &[TabInfo], project: &str, project_tabs: &[KdlNode], cwd: &str) {
     if !switch_to(tabs, project) {
-        number(project, new_tabs_with_layout(&spec_layout(layout, project, cwd, home)));
+        number(project, new_tabs_with_layout(&session_layout(&[(project_tabs, project, cwd)])));
     }
 }
 
-/// Rewrites a project layout so its tabs are named into `project` and open in `cwd`.
-pub fn spec_layout(layout: &str, project: &str, cwd: &str, home: &str) -> String {
-    let mut out = String::new();
-    for line in layout.lines() {
-        let indent = &line[..line.len() - line.trim_start().len()];
-        let trimmed = line.trim_start();
-        let is_tab = trimmed
-            .strip_prefix("tab")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '{']));
-        let line = if is_tab {
-            let mut rest = trimmed["tab".len()..].to_string();
-            // Any name the layout gives the tab is replaced by the project prefix.
-            if let Some(i) = rest.find(r#"name=""#) {
-                let end = rest[i + 6..].find('"').map_or(rest.len(), |e| i + 6 + e + 1);
-                rest.replace_range(i..end, &format!(r#"name="{}""#, full_name(project, None)));
-            } else {
-                rest.insert_str(0, &format!(r#" name="{}""#, full_name(project, None)));
+/// The sidebar templates every tab gets, as in `sidebar.kdl`.
+const TAB_TEMPLATES: &str = r#"    default_tab_template {
+        pane split_direction="vertical" {
+            pane size=30 borderless=true {
+                plugin location="file:~/.config/zellij/plugins/sidebar.wasm"
             }
-            if !rest.contains("cwd=") {
-                rest.insert_str(0, &format!(r#" cwd="{cwd}""#));
-            }
-            format!("{indent}tab{rest}")
-        } else {
-            line.replace(r#"cwd "~"#, &format!(r#"cwd "{home}"#))
-        };
-        out.push_str(&line);
-        out.push('\n');
+            children
+        }
     }
+    new_tab_template {
+        pane split_direction="vertical" {
+            pane size=30 borderless=true {
+                plugin location="file:~/.config/zellij/plugins/sidebar.wasm"
+            }
+            pane
+        }
+    }
+"#;
+
+/// A project's `tab` node, named into the project and opening in `cwd` (or a `cwd` of its
+/// own, relative to the project's).
+fn project_tab(tab: &KdlNode, project: &str, cwd: &str) -> KdlNode {
+    let mut tab = tab.clone();
+    tab.insert("name", full_name(project, None));
+    let own = tab.get("cwd").and_then(|e| e.value().as_string()).map(str::to_string);
+    let cwd = match own {
+        Some(own) if own.starts_with('/') => own,
+        Some(own) => format!("{}/{own}", cwd.trim_end_matches('/')),
+        None => cwd.to_string(),
+    };
+    tab.insert("cwd", cwd);
+    tab
+}
+
+/// One layout holding every project's tabs, in order, with the sidebar templates. Each
+/// project is (its `tab` nodes, name, cwd). The first project's `focus=true` tab, or else
+/// its first tab, gets focus.
+pub fn session_layout(projects: &[(&[KdlNode], &str, &str)]) -> String {
+    let mut tabs: Vec<KdlNode> = Vec::new();
+    let mut focus = None;
+    for (n, (project_tabs, project, cwd)) in projects.iter().enumerate() {
+        for tab in project_tabs.iter() {
+            let focused = tab.get("focus").and_then(|e| e.value().as_bool()) == Some(true);
+            if n == 0 && focused && focus.is_none() {
+                focus = Some(tabs.len());
+            }
+            let mut tab = project_tab(tab, project, cwd);
+            // remove() compares identifiers with their source text, so it misses parsed ones.
+            tab.entries_mut().retain(|e| e.name().map(|n| n.value()) != Some("focus"));
+            tabs.push(tab);
+        }
+    }
+    if let Some(tab) = tabs.get_mut(focus.unwrap_or(0)) {
+        tab.insert("focus", true);
+    }
+    let mut out = format!("layout {{\n{TAB_TEMPLATES}");
+    for mut tab in tabs {
+        tab.fmt();
+        for line in tab.to_string().trim().lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
+    out.push_str("}\n");
     out
+}
+
+/// `base`, or `base 2`, `base 3`, … whichever no live session has.
+pub fn unique_session_name(base: &str, live: &[String]) -> String {
+    std::iter::once(base.to_string())
+        .chain((2..).map(|n| format!("{base} {n}")))
+        .find(|name| !live.contains(name))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kdl::KdlDocument;
+
+    fn tabs(kdl: &str) -> Vec<KdlNode> {
+        let doc: KdlDocument = kdl.parse().unwrap();
+        doc.nodes().to_vec()
+    }
+
+    #[test]
+    fn joins_projects_in_order() {
+        let one = tabs(r#"tab { pane command="hx"; }
+tab focus=true name="git" { pane command="sh" { args "-c" "echo '}'"; }; }"#);
+        let two = tabs(r#"tab focus=true cwd="sub"; tab cwd="/abs""#);
+        let layout = session_layout(&[(&one, "one", "/h/app"), (&two, "two", "/h/x/")]);
+        let doc: KdlDocument = layout.parse().unwrap();
+        let tabs: Vec<&KdlNode> = doc.nodes()[0].children().unwrap().nodes().iter().filter(|n| n.name().value() == "tab").collect();
+        let prop = |n: &KdlNode, k: &str| n.get(k).map(|e| e.value().to_string());
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(prop(tabs[0], "name").as_deref(), Some(r#""one/""#));
+        assert_eq!(prop(tabs[0], "cwd").as_deref(), Some(r#""/h/app""#));
+        assert_eq!(prop(tabs[0], "focus"), None);
+        assert_eq!(prop(tabs[1], "focus").as_deref(), Some("true"));
+        assert!(layout.contains("echo '}'"));
+        assert_eq!(prop(tabs[2], "name").as_deref(), Some(r#""two/""#));
+        assert_eq!(prop(tabs[2], "cwd").as_deref(), Some(r#""/h/x/sub""#));
+        assert_eq!(prop(tabs[2], "focus"), None);
+        assert_eq!(prop(tabs[3], "cwd").as_deref(), Some(r#""/abs""#));
+        assert_eq!(layout.matches("default_tab_template").count(), 1);
+    }
+
+    #[test]
+    fn focuses_first_tab_without_focus() {
+        let one = tabs("tab; tab");
+        let layout = session_layout(&[(&one, "one", "/h")]);
+        assert_eq!(layout.matches("focus=true").count(), 1);
+        assert!(layout.contains(r#"tab name="one/" cwd="/h" focus=true"#));
+    }
+
+    #[test]
+    fn numbers_taken_session_names() {
+        let live = vec!["work".to_string(), "work 2".to_string()];
+        assert_eq!(unique_session_name("home", &live), "home");
+        assert_eq!(unique_session_name("work", &live), "work 3");
+    }
 }

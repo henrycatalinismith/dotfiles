@@ -1,0 +1,12 @@
+project {
+    cwd "~/dotfiles"
+    tab {
+        pane command="hx"
+    }
+    tab focus=true {
+        pane command="lazygit"
+    }
+    tab {
+        pane command="opencode"
+    }
+}

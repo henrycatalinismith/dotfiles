@@ -29,10 +29,44 @@ tab's status is live. `shared/logical.rs` holds the naming and layout helpers,
 and each plugin pulls it in with `#[path]`.
 
 - **Tabs are created already in their project.** ⌘T, ⌘O, "Blank new project"
-  and opening a project layout all go through `logical.rs`, which creates each
-  tab as `{project}/` and adds the id Zellij returns. Project layouts are
-  rewritten on the way in, so each `tab` line gets `name="{project}/"` (replacing
-  any name it had) and the layout's `cwd`.
+  and opening a project all go through `logical.rs`, which creates each
+  tab as `{project}/` and adds the id Zellij returns. A project's tabs get
+  `name="{project}/"` (replacing any name they had) and the project's `cwd`.
+
+## Project and session files
+
+A project is a file in `~/.config/zellij/projects/*.kdl`, named after the
+file. Its `tab` nodes are ordinary Zellij layout tabs, so splits, `command`,
+`args` and so on all work. The sidebar templates are added by the plugin, so
+they don't go in the file. A tab's own `cwd` is relative to the project's, and
+its `focus=true` picks the tab you land on.
+
+```kdl
+project {
+    cwd "~/journal"
+    tab {
+        pane command="glow"
+    }
+}
+```
+
+A session template is a list of projects to open together, in order, in
+`~/.config/zellij/sessions/*.kdl`:
+
+```kdl
+session {
+    project "dotfiles"
+    project "nosedive"
+}
+```
+
+Both are read with the `kdl` crate (KDL v1, like Zellij's own files). Nodes
+the plugin doesn't know are skipped, so new settings can be added without
+breaking anything. A file that doesn't parse is left out of the pickers, and
+a session's projects that don't exist are skipped. `logical::session_layout`
+joins the projects' tabs into one layout with the sidebar templates. The first
+project's focused tab gets focus, and the navigator numbers the tabs as usual.
+A session is named after its template, or `work 2`, `work 3`… if that's taken.
 - **The navigator keeps names right.** On every tab update it fixes any
   `{project}/…` tab whose id part is wrong, and puts tabs Zellij named itself
   (`Tab #N`, e.g. from `zellij action new-tab`) into the last project you were
@@ -44,6 +78,16 @@ and each plugin pulls it in with `#[path]`.
 - **Project order** is creation order, taken from each project's lowest
   `tab_id`. Tab positions within the one Zellij session aren't kept grouped.
   The sidebar groups them instead.
+
+## Sessions
+
+- **From the palette** (New Session), the layout starts a new Zellij session,
+  which you're switched to.
+- **From the dashboard**, the session is still empty, so the tabs open in it
+  and it takes the template's name. No empty session is left behind.
+- **Custom session** lists every project. Space checks one, and the
+  numbers show the order they'll open in (the order you checked them). Enter
+  starts the session with a random name. Esc goes back.
 
 ## UX rules
 
@@ -71,8 +115,9 @@ These are deliberate. Don't simplify them away.
 - **The sidebar never shows a placeholder.** It draws as soon as it has data.
 - **The palette (⇧⌘P, or the sidebar's first button)** takes over the sidebar
   of the tab you're in, like the inbox does, rather than floating. It has
-  commands modelled on Rex's. "New Project" lists "Blank new project" plus the project
-  layouts in `~/.config/zellij/layouts`. Renaming a project renames every tab's
+  commands modelled on Rex's. "New Project" lists "Blank new project" plus the
+  projects in `~/.config/zellij/projects`. "New Session" lists "Blank session",
+  "Custom session" and the session templates. Renaming a project renames every tab's
   prefix. Esc, running a command or clicking elsewhere puts the list back.
 
 ## How it fits together
@@ -95,11 +140,11 @@ These are deliberate. Don't simplify them away.
   tab of `layouts/dashboard.kdl`, which is Zellij's `default_layout`, so it's
   what you see at startup. It also replaces the last tab when you close it
   (`DASHBOARD_TAB`, which must match the layout). It's the palette's New
-  Project page and nothing else: no buttons, no other views, and it ignores
+  Session page, plus the projects (to start the session with just one),
+  and nothing else: no buttons, no other views, and it ignores
   `open-palette`. Picking something opens it and closes the dashboard's tab.
   Esc does the same with a fresh blank project, or just closes it if other tabs
-  exist. Each layout's first `cwd "…"` line is the project's cwd, and `tab` lines
-  must start their line so they can be rewritten. The right of the tab is
+  exist. The right of the tab is
   `~/.local/bin/dashboard-splash` (a `cbonsai` growing live), which never exits.
 
 The plugin address and `mode "navigator"` must match exactly in two places
@@ -145,6 +190,8 @@ or messages silently go nowhere: `load_plugins` and the keybinds in
   (plugin reloads on switch, menu shortcuts). Confirm those in the app.
 - Check config and layouts with `zellij --config <file> setup --check` and
   `zellij --layout <file> setup --check`. Both really parse.
+- Unit tests run on the host, not wasm:
+  `rustup run stable cargo test --target aarch64-apple-darwin`.
 
 ## Ideas not done yet
 

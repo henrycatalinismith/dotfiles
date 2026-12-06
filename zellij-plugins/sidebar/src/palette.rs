@@ -1,12 +1,14 @@
 //! The command palette, drawn in place of the project list while it's open.
 
+use kdl::{KdlDocument, KdlNode};
 use zellij_tile::prelude::*;
 
 use crate::{truncate, RESET};
 
-/// Prints $HOME, then each project layout's name and contents, preceded by an ASCII
-/// record separator line. dashboard and sidebar are layouts but not projects.
-pub const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/layouts/*.kdl; do n=$(basename "$f" .kdl); case "$n" in dashboard|sidebar) continue;; esac; [ -f "$f" ] && printf '\036\n%s\n' "$n" && cat "$f"; done"#;
+/// Prints $HOME, then each project file's name and contents, preceded by an ASCII record
+/// separator line. Session templates follow the same way, their names prefixed with
+/// `session:`.
+pub const SPECS_SCRIPT: &str = r#"printf '%s\n' "$HOME"; for f in "$HOME"/.config/zellij/projects/*.kdl; do [ -f "$f" ] && printf '\036\n%s\n' "$(basename "$f" .kdl)" && cat "$f"; done; for f in "$HOME"/.config/zellij/sessions/*.kdl; do [ -f "$f" ] && printf '\036\nsession:%s\n' "$(basename "$f" .kdl)" && cat "$f"; done"#;
 
 #[derive(Clone, PartialEq)]
 pub enum Action {
@@ -20,19 +22,31 @@ pub enum Action {
     CloseProject,
     SwitchProject(String),
     NewSession,
+    BlankSession,
     OpenSession,
     RenameSession,
     SwitchSession(String),
     SwitchTab(usize),
     StartProject(usize),
+    StartSession(usize),
+    CustomSession,
+    ToggleProject(usize),
 }
 
-/// A project layout from ~/.config/zellij/layouts/*.kdl.
+/// A session template from ~/.config/zellij/sessions/*.kdl: projects to open, in order.
+#[derive(Clone)]
+pub struct SessionSpec {
+    pub label: String,
+    pub projects: Vec<String>,
+}
+
+/// A project from ~/.config/zellij/projects/*.kdl.
 #[derive(Clone)]
 pub struct ProjectSpec {
     pub label: String,
     pub cwd: String,
-    pub layout: String,
+    /// Zellij layout `tab` nodes.
+    pub tabs: Vec<KdlNode>,
 }
 
 #[derive(Clone)]
@@ -57,6 +71,8 @@ pub enum Page {
     Projects,
     NewProject,
     Sessions,
+    NewSession,
+    CustomSession,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,6 +86,7 @@ pub enum Input {
     Back,
     Close,
     Move(isize),
+    Toggle,
     Submit,
     OpenSubmenu,
     Edited,
@@ -88,6 +105,8 @@ pub struct Palette {
     list_rows: usize,
     /// Cmd+A selected the whole query; the next edit replaces it.
     all_selected: bool,
+    /// The Custom Session page's checked projects, as spec indices in the order checked.
+    pub checked: Vec<usize>,
 }
 
 impl Palette {
@@ -95,6 +114,16 @@ impl Palette {
         self.page = page;
         self.query.clear();
         self.selected = 0;
+        self.checked.clear();
+    }
+
+    pub fn toggle(&mut self, spec: usize) {
+        match self.checked.iter().position(|&c| c == spec) {
+            Some(i) => {
+                self.checked.remove(i);
+            }
+            None => self.checked.push(spec),
+        }
     }
 
     pub fn open_prompt(&mut self, prompt: Prompt, value: String) {
@@ -171,6 +200,7 @@ impl Palette {
             BareKey::Right if self.prompt.is_none() => Input::OpenSubmenu,
             BareKey::Left if self.prompt.is_none() && self.query.is_empty() => Input::Back,
             BareKey::Enter => Input::Submit,
+            BareKey::Char(' ') if self.page == Page::CustomSession && self.prompt.is_none() => Input::Toggle,
             BareKey::Backspace if ctrl || alt => {
                 self.delete_word_backward();
                 Input::Edited
@@ -214,6 +244,8 @@ impl Palette {
             (_, Page::Projects) => "switch project",
             (_, Page::Sessions) => "switch session",
             (_, Page::NewProject) => "new project",
+            (_, Page::NewSession) => "new session",
+            (_, Page::CustomSession) => "custom session",
             _ => "command palette",
         }
     }
@@ -227,6 +259,8 @@ impl Palette {
             (_, Page::Projects) => "Switch to project",
             (_, Page::Sessions) => "Switch to session",
             (_, Page::NewProject) => "Start project",
+            (_, Page::NewSession) => "Start session",
+            (_, Page::CustomSession) => "Pick projects",
             _ => "Search",
         };
         let icon = if self.prompt.is_some() { "\u{f040}" } else { "\u{f002}" };
@@ -329,29 +363,68 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i64> {
     Some(score)
 }
 
-/// Takes $HOME, then each layout's name, contents and first `cwd "…"` line, which is the
-/// layout-wide one.
-pub fn parse_specs(out: &str) -> (String, Vec<ProjectSpec>) {
+/// Takes $HOME, then each project's name and file, and each session template's. Files that
+/// don't parse are left out, and so are settings this doesn't know, so they can be added
+/// without breaking older plugins.
+pub fn parse_specs(out: &str) -> (Vec<ProjectSpec>, Vec<SessionSpec>) {
     let mut chunks = out.split("\u{1e}\n");
     let home = chunks.next().unwrap_or("").trim().to_string();
-    let expand = |p: String| match p.strip_prefix('~') {
+    let (sessions, projects): (Vec<&str>, Vec<&str>) = chunks.partition(|c| c.starts_with("session:"));
+    let projects = projects.into_iter().filter_map(|c| parse_project(c, &home)).collect();
+    let sessions = sessions.into_iter().filter_map(parse_session).collect();
+    (projects, sessions)
+}
+
+/// The name, then the KDL, and the children of its top-level `node`.
+fn read_chunk<'a>(chunk: &'a str, node: &str) -> Option<(&'a str, Vec<KdlNode>)> {
+    let (label, body) = chunk.split_once('\n').unwrap_or((chunk, ""));
+    let doc: KdlDocument = body.parse().ok()?;
+    let children = doc.get(node)?.children().map(|c| c.nodes().to_vec()).unwrap_or_default();
+    Some((label.trim(), children))
+}
+
+fn first_string(node: &KdlNode) -> Option<&str> {
+    node.entries().iter().find(|e| e.name().is_none())?.value().as_string()
+}
+
+/// `project { cwd "~/app"; tab { … } … }`. The tabs are Zellij layout `tab` nodes.
+fn parse_project(chunk: &str, home: &str) -> Option<ProjectSpec> {
+    let (label, children) = read_chunk(chunk, "project")?;
+    let cwd = children.iter().find(|n| n.name().value() == "cwd").and_then(first_string).unwrap_or("~");
+    let cwd = match cwd.strip_prefix('~') {
         Some(rest) => format!("{home}{rest}"),
-        None => p,
+        None => cwd.to_string(),
     };
-    let specs = chunks
-        .map(|chunk| {
-            let (label, layout) = chunk.split_once('\n').unwrap_or((chunk, ""));
-            let cwd = layout
-                .lines()
-                .map(str::trim)
-                .find(|l| l.starts_with("cwd "))
-                .and_then(|l| l.split('"').nth(1).map(str::to_string));
-            ProjectSpec {
-                label: label.trim().to_string(),
-                cwd: expand(cwd.unwrap_or_else(|| "~".into())),
-                layout: layout.to_string(),
-            }
-        })
+    let tabs = children.into_iter().filter(|n| n.name().value() == "tab").collect();
+    Some(ProjectSpec { label: label.to_string(), cwd, tabs })
+}
+
+/// `session { project "app"; project "journal" }`, opened in that order.
+fn parse_session(chunk: &str) -> Option<SessionSpec> {
+    let (label, children) = read_chunk(chunk, "session")?;
+    let projects = children
+        .iter()
+        .filter(|n| n.name().value() == "project")
+        .filter_map(first_string)
+        .map(str::to_string)
         .collect();
-    (home, specs)
+    Some(SessionSpec { label: label.trim_start_matches("session:").to_string(), projects })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_projects_and_sessions() {
+        let out = "/h\n\u{1e}\napp\n// App.\nproject {\n    cwd \"~/app\"\n    icon \"x\"\n    tab focus=true {\n        pane command=\"hx\"\n    }\n    tab\n}\n\u{1e}\nbroken\nproject {\n\u{1e}\nsession:work\nsession {\n    project \"app\"\n    focus \"app\"\n    project \"journal\"\n}\n";
+        let (specs, sessions) = parse_specs(out);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].label, "app");
+        assert_eq!(specs[0].cwd, "/h/app");
+        assert_eq!(specs[0].tabs.len(), 2);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].label, "work");
+        assert_eq!(sessions[0].projects, vec!["app", "journal"]);
+    }
 }

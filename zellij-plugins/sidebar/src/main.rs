@@ -5,7 +5,7 @@ use zellij_tile::prelude::*;
 mod logical;
 mod palette;
 
-use palette::{Action, Input, Item, Page, Palette, Prompt, ProjectSpec};
+use palette::{Action, Input, Item, Page, Palette, Prompt, ProjectSpec, SessionSpec};
 
 const RESET: &str = "\u{1b}[0m";
 
@@ -101,9 +101,13 @@ struct Sidebar {
     inbox_rows: Vec<usize>,
     inbox_scroll: usize,
     palette: Palette,
-    /// Project layouts for the palette's New Project page, and the $HOME they were read with.
+    /// Projects for the palette's New Project page.
     specs: Vec<ProjectSpec>,
-    home: String,
+    /// Session templates for the New Session page.
+    session_specs: Vec<SessionSpec>,
+    /// A session waiting on the list of live sessions before it starts: the name to give
+    /// it (none for a random one) and the projects to open, as indices into `specs`.
+    pending_session: Option<(Option<String>, Vec<usize>)>,
 }
 /// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
 const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
@@ -164,7 +168,7 @@ impl ZellijPlugin for Sidebar {
                 }
                 if self.dashboard {
                     self.open_palette();
-                    self.palette.open_page(Page::NewProject);
+                    self.palette.open_page(Page::NewSession);
                 }
                 set_timeout(TICK);
                 true
@@ -225,12 +229,13 @@ impl ZellijPlugin for Sidebar {
                     Some("next") => self.step_session(1),
                     Some("prev") => self.step_session(-1),
                     Some("leave") => self.leave_empty_session(),
+                    Some("start") => self.start_pending_session(),
                     _ => {}
                 }
                 self.view == View::Palette
             }
             Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("specs") => {
-                (self.home, self.specs) = palette::parse_specs(&String::from_utf8_lossy(&stdout));
+                (self.specs, self.session_specs) = palette::parse_specs(&String::from_utf8_lossy(&stdout));
                 self.view == View::Palette
             }
             Event::Key(key) if self.view == View::Palette => self.palette_key(key),
@@ -851,7 +856,7 @@ impl Sidebar {
                     Item::new("Close Tab", "⌘W", false, Action::CloseTab),
                     Item::new("New Floating Pane", "⌘P", false, Action::NewFloatingPane),
                     Item::new("Close Project", "", false, Action::CloseProject),
-                    Item::new("New Session", "", false, Action::NewSession),
+                    Item::new("New Session", "", true, Action::NewSession),
                     Item::new("Open Session", "", true, Action::OpenSession),
                     Item::new("Rename Session", "", true, Action::RenameSession),
                 ];
@@ -889,6 +894,41 @@ impl Sidebar {
                 );
                 items
             }
+            Page::NewSession => {
+                // On the dashboard, a blank session is this one with a blank project in it.
+                let blank = if self.dashboard { Action::BlankProject } else { Action::BlankSession };
+                let mut items = vec![
+                    Item::new("Blank session", "", false, blank),
+                    Item::new("Custom session", "", true, Action::CustomSession),
+                ];
+                items.extend(self.session_specs.iter().enumerate().map(|(i, spec)| Item {
+                    title: spec.label.clone(),
+                    detail: spec.projects.join(", "),
+                    hint: String::new(),
+                    submenu: false,
+                    action: Action::StartSession(i),
+                }));
+                // The dashboard is an empty session, so single projects can start it too.
+                if self.dashboard {
+                    items.extend(self.specs.iter().enumerate().map(|(i, spec)| {
+                        Item::new(&spec.label, "project", false, Action::StartProject(i))
+                    }));
+                }
+                items
+            }
+            Page::CustomSession => self
+                .specs
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| {
+                    let order = self.palette.checked.iter().position(|&c| c == i);
+                    let (box_, hint) = match order {
+                        Some(n) => ("\u{f0132}", (n + 1).to_string()),
+                        None => ("\u{f0131}", String::new()),
+                    };
+                    Item::new(&format!("{box_} {}", spec.label), &hint, false, Action::ToggleProject(i))
+                })
+                .collect(),
         };
         self.palette.filter(items)
     }
@@ -916,6 +956,22 @@ impl Sidebar {
         match action {
             Action::ChangeProject => return self.palette.open_page(Page::Projects),
             Action::NewProject => return self.palette.open_page(Page::NewProject),
+            Action::NewSession => {
+                // For the names already taken, ready for picking a template.
+                list_sessions("list");
+                return self.palette.open_page(Page::NewSession);
+            }
+            Action::CustomSession => return self.palette.open_page(Page::CustomSession),
+            Action::ToggleProject(i) => return self.palette.toggle(i),
+            Action::StartSession(i) => {
+                let Some(spec) = self.session_specs.get(i) else { return };
+                let projects = spec
+                    .projects
+                    .iter()
+                    .filter_map(|name| self.specs.iter().position(|s| &s.label == name))
+                    .collect();
+                return self.start_session(Some(spec.label.clone()), projects);
+            }
             Action::RenameProject => {
                 let current = logical::current(&self.current_tabs).unwrap_or_default().to_string();
                 return self.palette.open_prompt(Prompt::RenameProject, current);
@@ -938,7 +994,7 @@ impl Sidebar {
                     self.close_project(&project);
                 }
             }
-            Action::NewSession => switch_session(None),
+            Action::BlankSession => switch_session(None),
             Action::SwitchSession(name) => {
                 if self.session_name.as_deref() != Some(name.as_str()) {
                     switch_session(Some(&name));
@@ -949,7 +1005,7 @@ impl Sidebar {
             }
             Action::StartProject(i) => {
                 if let Some(spec) = self.specs.get(i) {
-                    logical::open_project(&self.current_tabs, &spec.label, &spec.layout, &spec.cwd, &self.home);
+                    logical::open_project(&self.current_tabs, &spec.label, &spec.tabs, &spec.cwd);
                 }
             }
             _ if self.dashboard => {}
@@ -975,12 +1031,50 @@ impl Sidebar {
             Action::SwitchTab(position) => switch_tab_to(position as u32 + 1),
             Action::ChangeProject
             | Action::NewProject
+            | Action::NewSession
+            | Action::CustomSession
+            | Action::ToggleProject(_)
+            | Action::StartSession(_)
             | Action::RenameProject
             | Action::OpenSession
             | Action::RenameSession => {}
         }
         if self.dashboard {
             self.close_dashboard();
+        }
+    }
+
+    /// Asks for the live sessions, so the name can be made unique, then starts the session.
+    fn start_session(&mut self, name: Option<String>, projects: Vec<usize>) {
+        if projects.is_empty() {
+            return;
+        }
+        self.pending_session = Some((name, projects));
+        list_sessions("start");
+        self.close_palette();
+    }
+
+    /// Opens the pending session's projects in one layout. The dashboard is an empty
+    /// session already, so it fills itself and takes the name rather than leaving itself
+    /// behind; anywhere else a new session is created and switched to.
+    fn start_pending_session(&mut self) {
+        let Some((name, projects)) = self.pending_session.take() else { return };
+        let parts: Vec<(&[kdl::KdlNode], &str, &str)> = projects
+            .iter()
+            .filter_map(|&i| self.specs.get(i))
+            .map(|s| (s.tabs.as_slice(), s.label.as_str(), s.cwd.as_str()))
+            .collect();
+        let layout = logical::session_layout(&parts);
+        let name = name.map(|n| logical::unique_session_name(&n, &self.sessions));
+        if self.dashboard {
+            new_tabs_with_layout(&layout);
+            if let Some(name) = name {
+                rename_session(&name);
+                self.session_name = Some(name);
+            }
+            self.close_dashboard();
+        } else {
+            switch_session_with_layout(name.as_deref(), LayoutInfo::Stringified(layout), None);
         }
     }
 
@@ -1010,7 +1104,9 @@ impl Sidebar {
     }
 
     fn palette_back(&mut self) {
-        if self.dashboard {
+        if self.palette.page == Page::CustomSession && self.palette.query.is_empty() {
+            self.palette.open_page(Page::NewSession);
+        } else if self.dashboard {
             if self.palette.query.is_empty() {
                 self.dismiss_dashboard();
             } else {
@@ -1046,8 +1142,17 @@ impl Sidebar {
                     self.run_palette(action);
                 }
             }
+            Input::Toggle => {
+                if let Some(Action::ToggleProject(i)) = self.palette_items().get(self.palette.selected).map(|i| i.action.clone()) {
+                    self.palette.toggle(i);
+                }
+            }
             Input::Submit => {
-                if self.palette.prompt == Some(Prompt::RenameSession) {
+                if self.palette.page == Page::CustomSession && self.palette.prompt.is_none() {
+                    // A random name, from Zellij (or the dashboard session's own).
+                    let checked = self.palette.checked.clone();
+                    self.start_session(None, checked);
+                } else if self.palette.prompt == Some(Prompt::RenameSession) {
                     self.rename_session();
                 } else if self.palette.prompt.is_some() {
                     self.rename_project();
