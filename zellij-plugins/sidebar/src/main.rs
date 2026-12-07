@@ -1618,7 +1618,17 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String, S
     } else {
         rest.trim().to_string()
     };
+    // A pane named after a known program (`pane command="sh" name="pgcli"`) gets that
+    // program's icon rather than its wrapper's or interpreter's.
+    let program = match title {
+        Some(t) if has_icon(t) => t.to_string(),
+        _ => program,
+    };
     (program, label, detail)
+}
+
+fn has_icon(program: &str) -> bool {
+    icon_for(program) != icon_for("")
 }
 
 fn program_title(title: &str, command: &str, program: &str) -> bool {
@@ -1655,6 +1665,9 @@ fn icon_for(program: &str) -> (&'static str, u8, u8) {
         "kubectl" | "k9s" => ("\u{f10fe}", 26, 231),
         "htop" | "btop" | "top" => ("\u{f0128}", 160, 231),
         "nethack" => ("\u{f0787}", 94, 231),
+        "postgres" | "postgresql" | "psql" => ("\u{e76e}", 67, 231),
+        "pgcli" => ("\u{f0866}", 67, 231),
+        "harlequin" => ("\u{f08cf}", 228, 16),
         _ => ("\u{f489}", 0, 250),
     }
 }
