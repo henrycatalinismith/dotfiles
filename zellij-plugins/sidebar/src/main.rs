@@ -20,6 +20,10 @@ struct Row {
     is_current_project: bool,
     is_active_tab: bool,
     status: AttentionStatus,
+    /// The lazygit pane, whose repo's unstaged changes are counted.
+    lazygit_pane: Option<u32>,
+    /// Unstaged lines (added, removed), new files included.
+    diff: Option<(u32, u32)>,
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -42,6 +46,13 @@ enum Button {
 /// The first line is the session the command ran from, which the navigator can't otherwise tell.
 const LIST_SESSIONS_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; printf '%s\n' "$ZELLIJ_SESSION_NAME"; zellij list-sessions --short --no-formatting"#;
 /// Kills a session once its client has had a moment to switch away.
+/// Prints "added removed" for the repo at $1's unstaged changes, counting untracked text files as added.
+const DIFF_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:/usr/bin:/bin:$PATH"; cd "$1" 2>/dev/null || exit 0
+{ git diff --numstat 2>/dev/null | awk '$1 != "-" { print $1, $2 }'
+  git ls-files -z --others --exclude-standard 2>/dev/null | xargs -0 grep -cIh '' 2>/dev/null | awk '{ print $1, 0 }'
+} | awk '{ a += $1; d += $2 } END { print a + 0, d + 0 }'"#;
+/// Timer ticks between diff refreshes.
+const DIFF_EVERY: u32 = 30;
 const KILL_SESSION_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; (sleep 1; zellij kill-session "$1") >/dev/null 2>&1 &"#;
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -109,6 +120,8 @@ struct Sidebar {
     /// A session waiting on the list of live sessions before it starts: the name to give
     /// it (none for a random one) and the projects to open, as indices into `specs`.
     pending_session: Option<(Option<String>, Vec<usize>)>,
+    /// Unstaged line counts by tab id, for lazygit tabs.
+    diff_stats: BTreeMap<usize, (u32, u32)>,
 }
 /// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
 const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
@@ -177,6 +190,9 @@ impl ZellijPlugin for Sidebar {
             Event::Timer(_) => {
                 set_timeout(TICK);
                 self.ticks = self.ticks.wrapping_add(1);
+                if self.ticks % DIFF_EVERY == 0 {
+                    self.refresh_diffs();
+                }
                 self.rows.iter().any(|r| r.status == AttentionStatus::Working)
             }
             Event::ModeUpdate(mode) => {
@@ -234,6 +250,17 @@ impl ZellijPlugin for Sidebar {
                     _ => {}
                 }
                 self.view == View::Palette
+            }
+            Event::RunCommandResult(_, stdout, _, ctx) if ctx.contains_key("diff") => {
+                let Some(tab_id) = ctx.get("diff").and_then(|t| t.parse().ok()) else { return false };
+                let stdout = String::from_utf8_lossy(&stdout);
+                let mut nums = stdout.split_whitespace().filter_map(|n| n.parse::<u32>().ok());
+                let (a, d) = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
+                if self.diff_stats.insert(tab_id, (a, d)) == Some((a, d)) {
+                    return false;
+                }
+                self.rebuild();
+                true
             }
             Event::RunCommandResult(_, _, _, ctx) if ctx.contains_key("saved") => {
                 load_specs();
@@ -515,6 +542,7 @@ impl Sidebar {
         self.rows.clear();
         self.lines.clear();
         let current = logical::current(&self.current_tabs).map(str::to_string);
+        let mut new_lazygit = false;
         for (project, tabs) in logical::groups(&self.current_tabs) {
             let is_current = current.as_deref() == Some(project.as_str());
             // Before the first project too, to set it apart from the session title.
@@ -532,6 +560,11 @@ impl Sidebar {
                     s => s,
                 };
                 project_status = project_status.max(status);
+                let lazygit_pane = if program == "lazygit" { lazygit_pane(tab_panes) } else { None };
+                let diff = lazygit_pane.and(self.diff_stats.get(&t.tab_id).copied());
+                if lazygit_pane.is_some() && diff.is_none() {
+                    new_lazygit = true;
+                }
                 self.lines.push(Line::Item(self.rows.len()));
                 self.rows.push(Row {
                     project: project.clone(),
@@ -543,6 +576,8 @@ impl Sidebar {
                     is_current_project: is_current,
                     is_active_tab: t.active,
                     status,
+                    lazygit_pane,
+                    diff,
                 });
             }
             // In the current project only the working spinner shows; the other badges are
@@ -567,6 +602,9 @@ impl Sidebar {
             })
             .collect();
         self.inbox_rows.sort_by_key(|&i| rank(&self.rows[i]));
+        if new_lazygit {
+            self.refresh_diffs();
+        }
 
         let keep = previous.and_then(|p| self.rows.iter().position(|r| r.tab_id == p));
         self.cursor = match keep {
@@ -577,6 +615,24 @@ impl Sidebar {
                 .position(|r| r.is_current_project && r.is_active_tab)
                 .unwrap_or(0),
         };
+    }
+
+    /// Counts each lazygit tab's unstaged changes. Only the visible sidebar asks, so
+    /// background tabs' sidebars don't each run git.
+    fn refresh_diffs(&mut self) {
+        if self.navigator || self.dashboard || !self.permitted || !self.in_active_tab() {
+            return;
+        }
+        let live: Vec<usize> = self.rows.iter().map(|r| r.tab_id).collect();
+        self.diff_stats.retain(|id, _| live.contains(id));
+        for row in &self.rows {
+            let Some(pane) = row.lazygit_pane else { continue };
+            self.diff_stats.entry(row.tab_id).or_insert((0, 0));
+            let Ok(cwd) = get_pane_cwd(PaneId::Terminal(pane)) else { continue };
+            let cwd = cwd.display().to_string();
+            let ctx = BTreeMap::from([("diff".to_string(), row.tab_id.to_string())]);
+            run_command(&["sh", "-c", DIFF_SCRIPT, "sh", &cwd], ctx);
+        }
     }
 
     /// The inbox's `body` visible rows, inside the sidebar's box.
@@ -1485,6 +1541,19 @@ fn running_command(pane: &PaneInfo) -> Option<String> {
     Some(format!("{program} {}", rest.join(" ")))
 }
 
+/// The pane running lazygit in a tab.
+fn lazygit_pane(panes: Option<&Vec<PaneInfo>>) -> Option<u32> {
+    panes?
+        .iter()
+        .filter(|p| !p.is_plugin)
+        .find(|p| {
+            let command = running_command(p).or_else(|| p.terminal_command.clone()).unwrap_or_default();
+            let first = command.split_whitespace().next().unwrap_or("");
+            first.rsplit('/').next() == Some("lazygit")
+        })
+        .map(|p| p.id)
+}
+
 /// Returns (program for the icon, label, detail).
 fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String, String) {
     // The project prefix is shown as the box around the tab, not in its name.
@@ -1690,7 +1759,23 @@ fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, 
 
     // " G  label detail   ✓  " — chip is 3 cells wide so the glyph lines up with the
     // project name, then 1 gap, and the badge takes 3 cells on the right when present.
-    let used = 3 + 1 + if badge.is_some() { 3 } else { 0 } + if hovered { 2 } else { 0 };
+    // Unstaged changes, right-aligned before the badge: green added, red removed.
+    let (diff, diff_len) = match row.diff {
+        Some((a, d)) if a > 0 || d > 0 => {
+            let mut parts = Vec::new();
+            if a > 0 {
+                parts.push((format!("+{a}"), "\u{1b}[38;5;114m"));
+            }
+            if d > 0 {
+                parts.push((format!("-{d}"), "\u{1b}[38;5;203m"));
+            }
+            let text: String = parts.iter().map(|(t, c)| format!("{c}{t} ")).collect();
+            let len = parts.iter().map(|(t, _)| t.len() + 1).sum::<usize>() + 1;
+            (format!("{text} "), len)
+        }
+        _ => (String::new(), 0),
+    };
+    let used = 3 + 1 + if badge.is_some() { 3 } else { 0 } + if hovered { 2 } else { 0 } + diff_len;
     let avail = cols.saturating_sub(used + 1);
     let label = truncate(&row.label, avail);
     let label_len = label.chars().count();
@@ -1709,7 +1794,7 @@ fn render_item_inner(row: &Row, under_cursor: bool, hovered: bool, cols: usize, 
     let close = if hovered { format!("\u{1b}[38;5;203m×{row_bg} ") } else { String::new() };
 
     format!(
-        "{chip}{RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{badge}{close}{RESET}",
+        "{chip}{RESET}{row_bg} {label_fg}{label}\u{1b}[22m{detail_fg}{detail}{}{diff}{badge}{close}{RESET}",
         " ".repeat(pad)
     )
 }

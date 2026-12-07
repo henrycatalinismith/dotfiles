@@ -109,6 +109,10 @@ These are deliberate. Don't simplify them away.
   `lazygit`), with an icon chip, not by tab name. If the program sets its own
   pane title (opencode's `OC | session name`), that title replaces the label,
   but the icon still comes from the program.
+- **lazygit tabs show unstaged changes** at the right edge, before any badge:
+  lines added in green, removed in red, with new files counted as added. A
+  side that's zero is left out, and a clean repo shows nothing. Only the
+  sidebar in the active tab runs git, every 3s.
 - **Every project and tab is in the sidebar** at once. Projects sorted by
   creation time, oldest at the top. Clicking, Enter, or Ctrl+Tab / Ctrl+Shift+Tab move through
   them in sidebar order, crossing into the next project after its last tab.
