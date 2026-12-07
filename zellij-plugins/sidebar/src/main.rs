@@ -1600,7 +1600,15 @@ fn tab_label(tab: &TabInfo, panes: Option<&Vec<PaneInfo>>) -> (String, String, S
             let t = p.title.trim();
             t.strip_prefix("OC | ").unwrap_or(t)
         })
-        .filter(|t| program_title(t, source, &program));
+        .filter(|t| program_title(t, source, &program))
+        // zellij titles a command pane after its command, and that title outlives the
+        // command when something else runs there next (glow quit, then lazygit).
+        .filter(|t| {
+            let started = pane.and_then(|p| p.terminal_command.as_deref()).unwrap_or("");
+            let started = started.split_whitespace().next().unwrap_or("");
+            let started = started.rsplit('/').next().unwrap_or(started);
+            started.is_empty() || started == program || !t.eq_ignore_ascii_case(started)
+        });
     let label = title.map(str::to_string).unwrap_or_else(|| program.clone());
     let detail = if user_named_tab && !name.eq_ignore_ascii_case(&label) && !name.eq_ignore_ascii_case(&program) {
         name.clone()
