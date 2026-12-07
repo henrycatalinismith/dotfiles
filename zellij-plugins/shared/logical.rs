@@ -236,13 +236,54 @@ fn is_sidebar(pane: &KdlNode) -> bool {
     })
 }
 
+/// A command pane as a project file gives it: program name, args, and whether it starts
+/// suspended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpecCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub suspended: bool,
+}
+
+fn args_of(pane: &KdlNode) -> Vec<String> {
+    pane.children()
+        .and_then(|c| c.get("args"))
+        .map(|a| a.entries().iter().filter(|e| e.name().is_none()).filter_map(|e| e.value().as_string().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Every command pane in a project's `tab` nodes, at any depth.
+pub fn spec_commands(tabs: &[KdlNode]) -> Vec<SpecCommand> {
+    fn walk(node: &KdlNode, out: &mut Vec<SpecCommand>) {
+        if is_named(node, "pane") {
+            if let Some(command) = prop(node, "command") {
+                let suspended = node.children().and_then(|c| c.get("start_suspended")).and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) == Some(true);
+                out.push(SpecCommand { program: command.rsplit('/').next().unwrap_or(&command).to_string(), args: args_of(node), suspended });
+            }
+        }
+        for child in node.children().map(|c| c.nodes()).unwrap_or_default() {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    for tab in tabs {
+        walk(tab, &mut out);
+    }
+    out
+}
+
 /// Tidies a dumped pane for a project file. Commands keep only the program's name, cwds
 /// become relative to the project, and the dump's own state (sizes of a lone pane aside)
-/// goes. A split left holding a single pane once the sidebar is gone becomes that pane.
-fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str) -> KdlNode {
+/// goes. Args and start_suspended survive only when `known` (the project file's own
+/// command panes) has the same program with the same args. A split left holding a single
+/// pane once the sidebar is gone becomes that pane.
+fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str, known: &[SpecCommand]) -> KdlNode {
     drop_props(&mut pane, &["default_bg", "default_fg", "focus", "name"]);
+    let mut keep: Option<&SpecCommand> = None;
     if let Some(command) = prop(&pane, "command") {
         let program = command.rsplit('/').next().unwrap_or(&command).to_string();
+        let args = args_of(&pane);
+        keep = known.iter().find(|k| !k.args.is_empty() && k.program == program && k.args == args);
         set_prop(&mut pane, "command", program);
     }
     match prop(&pane, "cwd").map(|c| absolute(&c, layout_cwd)).and_then(|c| relative(&c, project_cwd)) {
@@ -253,8 +294,12 @@ fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str) -> KdlNode
         let nodes = std::mem::take(children.nodes_mut());
         *children.nodes_mut() = nodes
             .into_iter()
-            .filter(|n| !is_named(n, "args") && !is_named(n, "start_suspended") && !is_sidebar(n))
-            .map(|n| if is_named(&n, "pane") { saved_pane(n, layout_cwd, project_cwd) } else { n })
+            .filter(|n| {
+                !(is_named(n, "args") && keep.is_none())
+                    && !(is_named(n, "start_suspended") && !keep.is_some_and(|k| k.suspended))
+                    && !is_sidebar(n)
+            })
+            .map(|n| if is_named(&n, "pane") { saved_pane(n, layout_cwd, project_cwd, known) } else { n })
             .collect();
     }
     let children: Vec<KdlNode> = pane.children().map(|c| c.nodes().to_vec()).unwrap_or_default();
@@ -275,7 +320,7 @@ fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str) -> KdlNode
 }
 
 /// A tab from `dump_session_layout_for_tab`, as a project file's `tab` node.
-pub fn saved_tab(dump: &str, project_cwd: &str, focused: bool) -> Option<KdlNode> {
+pub fn saved_tab(dump: &str, project_cwd: &str, focused: bool, known: &[SpecCommand]) -> Option<KdlNode> {
     let doc: kdl::KdlDocument = dump.parse().ok()?;
     let layout = doc.get("layout")?;
     let layout_cwd = layout.children()?.get("cwd").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()).unwrap_or("").to_string();
@@ -293,7 +338,7 @@ pub fn saved_tab(dump: &str, project_cwd: &str, focused: bool) -> Option<KdlNode
             .into_iter()
             .filter(|n| is_named(n, "pane") && !is_sidebar(n))
             .map(|n| {
-                let mut pane = saved_pane(n, &tab_cwd, project_cwd);
+                let mut pane = saved_pane(n, &tab_cwd, project_cwd, known);
                 drop_props(&mut pane, &["size"]);
                 pane
             })
@@ -362,7 +407,7 @@ mod tests {
 
     #[test]
     fn saves_a_split_tab() {
-        let tab = saved_tab(DUMP, "/h/app", true).unwrap();
+        let tab = saved_tab(DUMP, "/h/app", true, &[]).unwrap();
         let file = project_file("~/app", &[tab]);
         assert_eq!(
             file,
@@ -393,7 +438,7 @@ mod tests {
         }
     }
 }"##;
-        let tab = saved_tab(dump, "/h/app", false).unwrap();
+        let tab = saved_tab(dump, "/h/app", false, &[]).unwrap();
         assert_eq!(project_file("~/app", &[tab]), "project {\n    cwd \"~/app\"\n    tab {\n        pane command=\"hx\"\n    }\n}\n");
     }
 
@@ -413,11 +458,44 @@ mod tests {
         }
     }
 }"#;
-        let tab = saved_tab(dump, "/h/app", false).unwrap();
+        let tab = saved_tab(dump, "/h/app", false, &[]).unwrap();
         assert_eq!(
             project_file("~/app", &[tab]),
             "project {\n    cwd \"~/app\"\n    tab {\n        pane size=\"50%\"\n        pane size=\"50%\" command=\"lazygit\"\n    }\n}\n"
         );
+    }
+
+    #[test]
+    fn keeps_args_the_project_file_had() {
+        let known = spec_commands(&tabs(
+            r#"tab { pane command="dotnet" { args "watch" "run"; start_suspended true; }; }
+tab { pane command="opencode"; }"#,
+        ));
+        let dump = r##"layout {
+    cwd "/h/app"
+    tab name="x/1" {
+        pane split_direction="vertical" {
+            pane size=30 borderless=true {
+                plugin location="file:/h/.config/zellij/plugins/sidebar.wasm"
+            }
+            pane split_direction="horizontal" {
+                pane command="/usr/local/bin/dotnet" size="50%" {
+                    args "watch" "run"
+                    start_suspended true
+                }
+                pane command="/opt/homebrew/bin/opencode" size="50%" {
+                    args "-s" "ses_1"
+                    start_suspended true
+                }
+            }
+        }
+    }
+}"##;
+        let tab = saved_tab(dump, "/h/app", false, &known).unwrap();
+        let file = project_file("~/app", &[tab]);
+        assert!(file.contains(r#"args "watch" "run""#), "{file}");
+        assert_eq!(file.matches("start_suspended").count(), 1, "{file}");
+        assert!(!file.contains("ses_1"), "{file}");
     }
 
     #[test]

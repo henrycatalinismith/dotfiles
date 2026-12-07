@@ -1153,13 +1153,14 @@ impl Sidebar {
     /// Saves a running project's tabs, as they are now, to projects/{name}.kdl.
     fn save_project(&self, project: &str, name: &str) {
         let cwd = self.project_cwd(project).unwrap_or_else(|| self.home.clone());
+        let known = self.specs.iter().find(|s| s.label == name).map(|s| logical::spec_commands(&s.tabs)).unwrap_or_default();
         let tabs: Vec<kdl::KdlNode> = self
             .rows
             .iter()
             .filter(|r| r.project == project)
             .filter_map(|r| {
                 let (dump, _) = dump_session_layout_for_tab(r.tab_position).ok()?;
-                logical::saved_tab(&dump, &cwd, r.is_active_tab)
+                logical::saved_tab(&dump, &cwd, r.is_active_tab, &known)
             })
             .collect();
         if tabs.is_empty() {
