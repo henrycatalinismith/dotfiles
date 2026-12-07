@@ -243,6 +243,7 @@ pub struct SpecCommand {
     pub program: String,
     pub args: Vec<String>,
     pub suspended: bool,
+    pub name: Option<String>,
 }
 
 fn args_of(pane: &KdlNode) -> Vec<String> {
@@ -258,7 +259,7 @@ pub fn spec_commands(tabs: &[KdlNode]) -> Vec<SpecCommand> {
         if is_named(node, "pane") {
             if let Some(command) = prop(node, "command") {
                 let suspended = node.children().and_then(|c| c.get("start_suspended")).and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) == Some(true);
-                out.push(SpecCommand { program: command.rsplit('/').next().unwrap_or(&command).to_string(), args: args_of(node), suspended });
+                out.push(SpecCommand { program: command.rsplit('/').next().unwrap_or(&command).to_string(), args: args_of(node), suspended, name: prop(node, "name") });
             }
         }
         for child in node.children().map(|c| c.nodes()).unwrap_or_default() {
@@ -274,7 +275,7 @@ pub fn spec_commands(tabs: &[KdlNode]) -> Vec<SpecCommand> {
 
 /// Tidies a dumped pane for a project file. Commands keep only the program's name, cwds
 /// become relative to the project, and the dump's own state (sizes of a lone pane aside)
-/// goes. Args and start_suspended survive only when `known` (the project file's own
+/// goes. Args, start_suspended and a pane name survive only when `known` (the project file's own
 /// command panes) has the same program with the same args. A split left holding a single
 /// pane once the sidebar is gone becomes that pane.
 fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str, known: &[SpecCommand]) -> KdlNode {
@@ -285,6 +286,9 @@ fn saved_pane(mut pane: KdlNode, layout_cwd: &str, project_cwd: &str, known: &[S
         let args = args_of(&pane);
         keep = known.iter().find(|k| !k.args.is_empty() && k.program == program && k.args == args);
         set_prop(&mut pane, "command", program);
+        if let Some(name) = keep.and_then(|k| k.name.clone()) {
+            pane.insert("name", name);
+        }
     }
     match prop(&pane, "cwd").map(|c| absolute(&c, layout_cwd)).and_then(|c| relative(&c, project_cwd)) {
         Some(cwd) => set_prop(&mut pane, "cwd", cwd),
@@ -468,7 +472,7 @@ mod tests {
     #[test]
     fn keeps_args_the_project_file_had() {
         let known = spec_commands(&tabs(
-            r#"tab { pane command="dotnet" { args "watch" "run"; start_suspended true; }; }
+            r#"tab { pane command="dotnet" name="api" { args "watch" "run"; start_suspended true; }; }
 tab { pane command="opencode"; }"#,
         ));
         let dump = r##"layout {
@@ -483,7 +487,7 @@ tab { pane command="opencode"; }"#,
                     args "watch" "run"
                     start_suspended true
                 }
-                pane command="/opt/homebrew/bin/opencode" size="50%" {
+                pane command="/opt/homebrew/bin/opencode" name="OC | x" size="50%" {
                     args "-s" "ses_1"
                     start_suspended true
                 }
@@ -496,6 +500,8 @@ tab { pane command="opencode"; }"#,
         assert!(file.contains(r#"args "watch" "run""#), "{file}");
         assert_eq!(file.matches("start_suspended").count(), 1, "{file}");
         assert!(!file.contains("ses_1"), "{file}");
+        assert!(file.contains(r#"name="api""#), "{file}");
+        assert_eq!(file.matches("name=").count(), 1, "{file}");
     }
 
     #[test]
