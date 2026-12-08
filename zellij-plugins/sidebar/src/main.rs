@@ -124,6 +124,8 @@ struct Sidebar {
     diff_stats: BTreeMap<usize, (u32, u32)>,
 }
 /// Same as `zellij action new-pane --floating`. Zellij.app's environment may not have Homebrew on PATH.
+/// Frame colours from the last ModeUpdate, shared by every sidebar.
+const FRAME_COLOURS: &str = "/cache/frame-colours";
 const NEW_FLOATING_SCRIPT: &str = r#"PATH="/opt/homebrew/bin:$PATH"; zellij --session "$1" action new-pane --floating"#;
 const DASHBOARD_TAB: &str = r#"layout {
     tab name="Dashboard" {
@@ -151,6 +153,13 @@ impl ZellijPlugin for Sidebar {
             // If MessagePlugin had to launch us as a pane, get out of the way.
             set_selectable(false);
             hide_self();
+        }
+        // Sidebars in tabs you haven't visited yet get no ModeUpdate, so start from the
+        // colours the last one saw instead of drawing nothing.
+        if let Ok(saved) = std::fs::read_to_string(FRAME_COLOURS) {
+            let mut lines = saved.lines();
+            self.frame_selected = lines.next().unwrap_or_default().to_string();
+            self.frame_unselected = lines.next().unwrap_or_default().to_string();
         }
         request_permission(&[
             PermissionType::ReadApplicationState,
@@ -202,6 +211,9 @@ impl ZellijPlugin for Sidebar {
                 let restyled = selected != self.frame_selected || unselected != self.frame_unselected;
                 self.frame_selected = selected;
                 self.frame_unselected = unselected;
+                if restyled {
+                    let _ = std::fs::write(FRAME_COLOURS, format!("{}\n{}", self.frame_selected, self.frame_unselected));
+                }
                 self.session_name = mode.session_name;
                 restyled
             }
@@ -283,8 +295,9 @@ impl ZellijPlugin for Sidebar {
         // The (cached) permission grant lands tens of ms after the first renders. Tab data
         // arrives sooner, so draw as soon as there's something to show.
         // Sidebars in background tabs only get their ModeUpdate once their tab is first
-        // focused. Until then the frame colours are unset and every project's box would be
-        // drawn in the default foreground, which looks like the selected frame.
+        // focused, so the colours come from FRAME_COLOURS until then. With neither, every
+        // project's box would be drawn in the default foreground, which looks like the
+        // selected frame.
         if self.navigator || self.frame_selected.is_empty() || (!self.permitted && self.rows.is_empty()) {
             return;
         }
@@ -542,9 +555,10 @@ impl Sidebar {
         let previous = self.rows.get(self.cursor).map(|r| r.tab_id);
         self.rows.clear();
         self.lines.clear();
-        let current = logical::current(&self.current_tabs).map(str::to_string);
+        let shown = self.tabs_as_seen_from_here();
+        let current = logical::current(&shown).map(str::to_string);
         let mut new_lazygit = false;
-        for (project, tabs) in logical::groups(&self.current_tabs) {
+        for (project, tabs) in logical::groups(&shown) {
             let is_current = current.as_deref() == Some(project.as_str());
             // Before the first project too, to set it apart from the session title.
             self.lines.push(Line::Gap);
@@ -845,16 +859,33 @@ impl Sidebar {
         votes.into_iter().rev().max_by_key(|(_, n, active)| (*n, *active)).map(|(cwd, _, _)| cwd)
     }
 
-    /// Whether this sidebar is in the tab you're looking at.
-    fn in_active_tab(&self) -> bool {
+    /// The position of the tab this sidebar lives in.
+    fn own_position(&self) -> Option<usize> {
         let own_id = self.plugin_id;
-        let mine = self
-            .current_panes
+        self.current_panes
             .panes
             .iter()
             .find(|(_, ps)| ps.iter().any(|p| p.is_plugin && p.id == own_id))
-            .map(|(position, _)| *position);
+            .map(|(position, _)| *position)
+    }
+
+    /// Whether this sidebar is in the tab you're looking at.
+    fn in_active_tab(&self) -> bool {
+        let mine = self.own_position();
         mine.is_some() && mine == self.current_tabs.iter().find(|t| t.active).map(|t| t.position)
+    }
+
+    /// The tabs, with this sidebar's own tab marked active. A sidebar is only seen while
+    /// its tab is active, and Zellij shows its last render on a switch before the
+    /// TabUpdate arrives, so drawing it that way already avoids a flash of the old tab.
+    fn tabs_as_seen_from_here(&self) -> Vec<TabInfo> {
+        let mut tabs = self.current_tabs.clone();
+        if let Some(own) = self.own_position() {
+            for t in &mut tabs {
+                t.active = t.position == own;
+            }
+        }
+        tabs
     }
 
     /// Passes a message on to the active tab's sidebar. Tabs without one get nothing,
