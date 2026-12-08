@@ -220,11 +220,12 @@ impl ZellijPlugin for Sidebar {
             Event::PaneUpdate(panes) => {
                 let own_id = self.plugin_id;
                 let was_focused = self.focused;
-                self.focused = panes
-                    .panes
-                    .values()
-                    .flatten()
-                    .any(|p| p.is_plugin && p.is_focused && p.id == own_id);
+                // Zellij keeps focus per client, and a detached client's focus can linger on
+                // the sidebar. A focused terminal in the same tab means someone is working there.
+                self.focused = panes.panes.values().any(|tab| {
+                    tab.iter().any(|p| p.is_plugin && p.is_focused && p.id == own_id)
+                        && !tab.iter().any(|p| !p.is_plugin && p.is_focused)
+                });
                 // Like a floating palette, it goes away once you click elsewhere.
                 if was_focused && !self.focused && self.view == View::Palette && !self.dashboard {
                     self.view = View::List;
