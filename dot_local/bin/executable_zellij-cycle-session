@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Switch to the next or previous running zellij session, wrapping around.
+# Usage: zellij-cycle-session next|prev
+set -euo pipefail
+PATH="/opt/homebrew/bin:$PATH"
+
+current=${ZELLIJ_SESSION_NAME:?not inside a zellij session}
+sessions=()
+while IFS= read -r line; do
+  [[ $line == *"(EXITED"* ]] && continue
+  sessions+=("${line%% *}")
+done < <(zellij list-sessions --no-formatting)
+
+count=${#sessions[@]}
+((count > 1)) || exit 0
+
+for i in "${!sessions[@]}"; do
+  [[ ${sessions[$i]} == "$current" ]] && break
+done
+
+case ${1:-next} in
+  next) step=1 ;;
+  prev) step=-1 ;;
+  *) echo "usage: zellij-cycle-session next|prev" >&2; exit 2 ;;
+esac
+
+exec zellij action switch-session "${sessions[$(((i + step + count) % count))]}"

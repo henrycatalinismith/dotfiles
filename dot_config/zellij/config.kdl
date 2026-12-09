@@ -13,5 +13,21 @@ keybinds {
     bind "Super w" { CloseFocus; }
     bind "Super Shift {" "Super {" "Ctrl Shift Tab" { GoToPreviousTab; }
     bind "Super Shift }" "Super }" "Ctrl Tab" { GoToNextTab; }
+    bind "Super Shift Up" {
+      Run "sh" "-c" "exec \"$HOME/.local/bin/zellij-cycle-session\" prev" {
+        floating true
+        close_on_exit true
+        width "1"
+        height "1"
+      }
+    }
+    bind "Super Shift Down" {
+      Run "sh" "-c" "exec \"$HOME/.local/bin/zellij-cycle-session\" next" {
+        floating true
+        close_on_exit true
+        width "1"
+        height "1"
+      }
+    }
   }
 }
