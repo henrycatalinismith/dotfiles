@@ -17,8 +17,3 @@ refreshPeriod = "168h"
 type = "file"
 url = "https://raw.githubusercontent.com/henrycatalinismith/darkstar/main/lazygit/darkstar.yml"
 refreshPeriod = "168h"
-
-[".config/zellij/themes/darkstar.kdl"]
-type = "file"
-url = "https://raw.githubusercontent.com/henrycatalinismith/darkstar/main/zellij/darkstar.kdl"
-refreshPeriod = "168h"

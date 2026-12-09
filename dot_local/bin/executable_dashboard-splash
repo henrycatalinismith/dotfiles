@@ -1,9 +1,0 @@
-#!/bin/sh
-# The dashboard tab's splash: a bonsai growing live, then another, forever. cbonsai
-# centres itself and handles resizes; the loop keeps the pane from ever showing
-# Zellij's "exited" prompt.
-PATH="/opt/homebrew/bin:$PATH"
-
-while :; do
-  cbonsai --live --infinite --time 0.04 --wait 10
-done

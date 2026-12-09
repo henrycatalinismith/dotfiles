@@ -1,9 +1,0 @@
-[package]
-name = "sidebar"
-version = "0.1.0"
-edition = "2021"
-
-
-[dependencies]
-zellij-tile.workspace = true
-kdl = "4"

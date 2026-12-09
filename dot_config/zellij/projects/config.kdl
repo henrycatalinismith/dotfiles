@@ -1,6 +1,0 @@
-project {
-    cwd "~/.config"
-    tab {
-        pane
-    }
-}

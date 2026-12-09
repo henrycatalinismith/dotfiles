@@ -1,6 +1,0 @@
-project {
-    cwd "~/journal"
-    tab {
-        pane command="glow"
-    }
-}

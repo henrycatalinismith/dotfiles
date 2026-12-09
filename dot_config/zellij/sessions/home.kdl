@@ -1,6 +1,0 @@
-session {
-    project "home"
-    project "dotfiles"
-    project "config"
-    project "journal"
-}
