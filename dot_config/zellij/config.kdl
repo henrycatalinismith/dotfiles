@@ -3,4 +3,5 @@ theme "darkstar"
 terminal {
   font "Lilex"
   font_size 15
+  window_decorations false
 }
