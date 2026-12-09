@@ -18,12 +18,6 @@ terminal {
 keybinds {
   shared {
     bind "Super t" { NewTab; }
-    bind "Super p" {
-      LaunchOrFocusPlugin "file:~/.config/zellij/plugins/picker.wasm" {
-        floating true
-        move_to_focused_tab true
-      }
-    }
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
     // Closing a session's last pane moves to the next session instead of quitting.
     bind "Super w" {

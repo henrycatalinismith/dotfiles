@@ -13,3 +13,4 @@
 .config/opencode/plugins/zellij-status
 .local/bin/dashboard-splash
 .agents/skills/new-tab-handoff
+.config/zellij/plugins
