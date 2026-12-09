@@ -19,12 +19,16 @@ target=$(jq -r --argjson self "$self" '
 ' <<<"$panes")
 [ -n "$target" ] || exit 0
 
-terminals=$(jq --argjson self "$self" '[.[] | select(.is_plugin == false and .id != $self)] | length' <<<"$panes")
+terminals=$(jq --argjson self "$self" '[.[] | select(.is_plugin == false and .is_floating == false and .id != $self)] | length' <<<"$panes")
 others=$(zellij list-sessions --no-formatting | grep -v '(EXITED' | awk -v s="$session" '$1 != s' | wc -l)
 
 if [[ $target == terminal_* ]] && [ "$terminals" -eq 1 ] && [ "$others" -gt 0 ]; then
   zellij-cycle-session next
-  sleep 0.3
-  exec zellij kill-session "$session"
+  # End this session only once the window has left it, or the window closes with it.
+  for _ in $(seq 50); do
+    [ "$(zellij action list-clients | tail -n +2 | wc -l)" -eq 0 ] && exec zellij kill-session "$session"
+    sleep 0.1
+  done
+  exit 1
 fi
 exec zellij action close-pane --pane-id "$target"
