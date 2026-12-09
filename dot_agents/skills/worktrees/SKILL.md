@@ -14,13 +14,11 @@ Never use `git worktree add` directly, and never use OpenCode's
 `worktree_create` tool (it puts worktrees in the wrong place).
 
 ```sh
-worktree <branch> [--repo <path>] [--base <ref>] [--prompt-file <file>]
+worktree <branch> [--repo <path>] [--base <ref>]
 ```
 
-It creates `~/worktree/<repo>-<branch with / as ->` and, inside Rex, opens a
-new tab in the current Rex session: opencode on the left, lazygit on the right.
-With `--prompt-file`, the new opencode starts working on that prompt
-immediately. Without it, opencode sits idle.
+It creates `~/worktree/<repo>-<branch with / as ->`. It doesn't open any
+terminal tabs or start opencode.
 
 ## Branch name
 
@@ -53,23 +51,18 @@ handoff prompt so it can carry on without asking anything:
      so uncommitted changes here are NOT in it (copy them over first if needed).
    - The next concrete step, and to start on it now.
    Write it as a direct instruction to the new agent, not a chat transcript.
-2. Run `worktree <branch> --prompt-file <file>` from the repo.
+2. Run `worktree <branch>` from the repo.
 3. Stop working on that task here. Tell the user the worktree path, the branch,
-   and that a new Rex tab has opened where opencode has already started.
+   and the command to start opencode on the handoff:
+   `cd <path> && opencode --prompt "$(cat <file>)"`
 
-If the user just wants an empty worktree, run `worktree <branch>` with no
-prompt file.
-
-## Outside Rex
-
-If the command says it is not in Rex, it only creates the worktree. Tell the
-user the path. Don't try to open tabs yourself.
+If the user just wants an empty worktree, run `worktree <branch>` and tell them
+the path. Don't try to open tabs yourself.
 
 ## Removing
 
 Run `worktree rm <branch>` from the repo (or pass `--repo <path>`). It removes
-the worktree, deletes the branch if it's merged (squash merges included) and
-closes its Rex tab. Don't do these steps by hand, and never `rm -rf` a worktree.
+the worktree and deletes the branch if it's merged (squash merges included). Don't do these steps by hand, and never `rm -rf` a worktree.
 
 If it refuses because of uncommitted changes, show the user what's uncommitted
 and ask before doing anything else.
