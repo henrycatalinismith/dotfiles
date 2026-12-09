@@ -30,3 +30,6 @@ defaults write com.apple.WindowManager EnableTilingOptionAccelerator -bool false
 defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
 defaults write com.apple.WindowManager StandardHideWidgets -bool true
 defaults write com.apple.WindowManager StageManagerHideWidgets -bool true
+
+# zellij: move Close Window off cmd+w so zellij gets it
+defaults write dev.zellij.Zellij NSUserKeyEquivalents -dict-add "Close Window" '@$w'
