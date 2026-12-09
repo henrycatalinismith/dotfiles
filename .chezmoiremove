@@ -10,7 +10,6 @@
 .config/safari.sh
 .config/trackpad.sh
 .config/windowmanager.sh
-.config/zsh/conf.d/40-zellij-title.zsh
 .config/opencode/plugins/zellij-status
 .local/bin/dashboard-splash
 .agents/skills/new-tab-handoff
