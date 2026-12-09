@@ -11,5 +11,7 @@ keybinds {
     bind "Super t" { NewTab; }
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
     bind "Super w" { CloseFocus; }
+    bind "Super Shift {" "Super {" { GoToPreviousTab; }
+    bind "Super Shift }" "Super }" { GoToNextTab; }
   }
 }
