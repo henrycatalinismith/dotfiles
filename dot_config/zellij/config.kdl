@@ -18,6 +18,12 @@ terminal {
 keybinds {
   shared {
     bind "Super t" { NewTab; }
+    bind "Super p" {
+      LaunchOrFocusPlugin "session-manager" {
+        floating true
+        move_to_focused_tab true
+      }
+    }
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
     bind "Super w" { CloseFocus; }
     bind "Super Shift {" "Super {" "Ctrl Shift Tab" { GoToPreviousTab; }

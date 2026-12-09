@@ -10,7 +10,6 @@
 .config/safari.sh
 .config/trackpad.sh
 .config/windowmanager.sh
-.config/zellij/layouts
 .config/zellij/plugins
 .config/zsh/conf.d/40-zellij-title.zsh
 .config/opencode/plugins/zellij-status
