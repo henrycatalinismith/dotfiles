@@ -11,8 +11,6 @@
 .config/trackpad.sh
 .config/windowmanager.sh
 .config/zellij/layouts
-.config/zellij/projects
-.config/zellij/sessions
 .config/zellij/plugins
 .config/zellij/themes
 .config/zsh/conf.d/40-zellij-title.zsh
