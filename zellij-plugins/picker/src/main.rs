@@ -34,7 +34,6 @@ impl ZellijPlugin for Picker {
     fn load(&mut self, _configuration: BTreeMap<String, String>) {
         request_permission(&[PermissionType::ReadApplicationState, PermissionType::ChangeApplicationState]);
         subscribe(&[EventType::SessionUpdate, EventType::Key, EventType::PermissionRequestResult]);
-        rename_plugin_pane(get_plugin_ids().plugin_id, "projects");
     }
 
     fn update(&mut self, event: Event) -> bool {
@@ -43,6 +42,10 @@ impl ZellijPlugin for Picker {
                 self.projects = projects(&sessions);
                 self.selected = self.selected.min(self.filtered().len().saturating_sub(1));
                 true
+            }
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                rename_plugin_pane(get_plugin_ids().plugin_id, "projects");
+                false
             }
             Event::Key(key) => self.key(key),
             _ => false,
