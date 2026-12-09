@@ -25,7 +25,15 @@ keybinds {
       }
     }
     // Only reaches zellij because setup-macos.sh moves Zellij.app's Close Window off cmd+w.
-    bind "Super w" { CloseFocus; }
+    // Closing a session's last pane moves to the next session instead of quitting.
+    bind "Super w" {
+      Run "sh" "-c" "exec \"$HOME/.local/bin/zellij-close\"" {
+        floating true
+        close_on_exit true
+        width "1"
+        height "1"
+      }
+    }
     bind "Super Shift {" "Super {" "Ctrl Shift Tab" { GoToPreviousTab; }
     bind "Super Shift }" "Super }" "Ctrl Tab" { GoToNextTab; }
     bind "Super Shift Up" {
