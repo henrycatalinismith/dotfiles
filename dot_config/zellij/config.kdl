@@ -1,5 +1,7 @@
 theme "darkstar"
 pane_frame_style "full"
+bars_hidden_on_start "status-bar"
+hidden_bars_notification false
 
 ui {
   pane_frames {
