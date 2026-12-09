@@ -1,0 +1,6 @@
+#!/bin/sh
+# Rebuild zellij plugins when their source changes.
+# Cargo.toml: {{ include "zellij-plugins/Cargo.toml" | sha256sum }}
+# picker/Cargo.toml: {{ include "zellij-plugins/picker/Cargo.toml" | sha256sum }}
+# picker/src/main.rs: {{ include "zellij-plugins/picker/src/main.rs" | sha256sum }}
+exec "{{ .chezmoi.sourceDir }}/zellij-plugins/build.sh"

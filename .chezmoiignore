@@ -4,3 +4,4 @@ brewfile
 {{ if ne .chezmoi.os "darwin" }}
 .local/bin/setup-macos.sh
 {{ end }}
+zellij-plugins
