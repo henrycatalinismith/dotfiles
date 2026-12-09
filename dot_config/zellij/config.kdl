@@ -1,0 +1,6 @@
+theme "darkstar"
+
+terminal {
+  font "Lilex"
+  font_size 15
+}

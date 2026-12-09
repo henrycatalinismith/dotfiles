@@ -12,7 +12,6 @@
 .config/windowmanager.sh
 .config/zellij/layouts
 .config/zellij/plugins
-.config/zellij/themes
 .config/zsh/conf.d/40-zellij-title.zsh
 .config/opencode/plugins/zellij-status
 .local/bin/dashboard-splash
