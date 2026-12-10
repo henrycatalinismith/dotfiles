@@ -1,2 +1,7 @@
 .DS_Store
 node_modules
+dot_config/box/sessions/box.kdl
+dot_config/box/sessions/zellij.kdl
+dot_config/box/sessions/zetkin.kdl
+dot_config/box/sessions/website.kdl
+dot_config/box/sessions/journal.kdl

@@ -1,0 +1,15 @@
+layout {
+    cwd "~/darkstar"
+    tab name="helix" focus=true {
+        pane command="hx"
+    }
+    tab name="lazygit" {
+        pane command="lazygit"
+    }
+    tab name="make" {
+        pane command="zsh" {
+            args "-i" "-c" "make"
+            start_suspended true
+        }
+    }
+}

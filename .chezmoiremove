@@ -13,3 +13,6 @@
 .local/bin/dashboard-splash
 .agents/skills/new-tab-handoff
 .config/zellij/plugins
+.local/bin/zp
+.config/zsh/conf.d/45-zp.zsh
+.config/box/layouts

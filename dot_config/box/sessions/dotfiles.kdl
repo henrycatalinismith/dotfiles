@@ -1,0 +1,9 @@
+layout {
+    cwd "~/dotfiles"
+    tab name="lazygit" focus=true {
+        pane command="lazygit"
+    }
+    tab name="zsh" {
+        pane command="zsh"
+    }
+}

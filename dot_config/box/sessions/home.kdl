@@ -1,0 +1,6 @@
+layout {
+    cwd "~"
+    tab name="zsh" focus=true {
+        pane command="zsh"
+    }
+}
