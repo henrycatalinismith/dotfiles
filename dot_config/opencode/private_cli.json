@@ -17,7 +17,8 @@
   "animations": true,
   "tabs": {
     "layout": "vertical",
-    "scope": "cwd"
+    "scope": "cwd",
+    "mode": "off"
   },
   "keybinds": {
     "agent.cycle": "tab,shift+tab"
